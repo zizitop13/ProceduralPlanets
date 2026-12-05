@@ -393,14 +393,14 @@ function bakeGas(renderer, params, uniforms, options, onProgress) {
 
   if (options.rings && params.gasRingsEnabled) {
     onProgress('Baking rings');
-    const W = 1024;
+    const W = 1024, H = options.physicalRing ? 128 : 1;
     const ringMat = new THREE.ShaderMaterial({
-      defines: { OCTAVES: GAS_OCTAVES },
-      uniforms: cloneBakeUniforms(uniforms, options),
+      defines: options.physicalRing ? { OCTAVES: GAS_OCTAVES, PP_PHYSICAL_RINGS: 1 } : { OCTAVES: GAS_OCTAVES },
+      uniforms: cloneBakeUniforms({ ...uniforms, ...options.physicalRing?.uniforms }, options),
       vertexShader: BAKE_VERTEX,
       fragmentShader: buildRingBakeFragment(W),
     });
-    const ringMap = bakeTexture(renderer, ringMat, W, 1);
+    const ringMap = bakeTexture(renderer, ringMat, W, H);
     ringMat.dispose();
     const inner = params.radius * params.gasRingInner;
     const outer = params.radius * params.gasRingOuter;
@@ -410,7 +410,10 @@ function bakeGas(renderer, params, uniforms, options, onProgress) {
     const uv = geometry.attributes.uv;
     for (let i = 0; i < pos.count; i++) {
       const r = Math.hypot(pos.getX(i), pos.getY(i));
-      uv.setXY(i, (r - inner) / Math.max(outer - inner, 1e-6), 0.5);
+      // RingGeometry duplicates its longitude seam. RotateX below maps
+      // increasing geometry angle to decreasing physical longitude.
+      const theta = options.physicalRing ? 1 - (i % 257) / 256 : 0.5;
+      uv.setXY(i, (r - inner) / Math.max(outer - inner, 1e-6), theta);
     }
     geometry.rotateX(-Math.PI / 2);   // ring plane = the equator (XZ)
     const ring = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
@@ -529,6 +532,8 @@ export async function bakePlanet(renderer, options = {}) {
     planet = Planet.fromJSON(source.serialize(), { starShader: source.starShaderBody });
     planet.time = source.time;
     planet.cloudTime = source.cloudTime;
+    planet.ringOrbitTime = source.ringOrbitTime;
+    if (source.ringDetail) planet.setRingDetail(2 * source.ringDetail.radiusMeters, source.ringDetail.mu, source.ringDetail.options);
   } else {
     const planetOptions = {};
     for (const [k, v] of Object.entries(options)) if (!BAKE_OPTION_KEYS.has(k)) planetOptions[k] = v;
@@ -538,7 +543,15 @@ export async function bakePlanet(renderer, options = {}) {
     // the gas bake reads the jet table
     planet._prepareFrame();
     planet._bakeFrame(renderer);
+    const physicalRing = planet._updatePhysicalRing();
+    if (physicalRing && options.rings !== false) {
+      const scale = planet.ringDetail.radiusMeters / planet.params.radius;
+      const mid = 0.5 * (physicalRing.model.innerRadius + physicalRing.model.outerRadius) / scale;
+      physicalRing.prepare(new THREE.Vector3(mid, 0, 0), new THREE.Quaternion(), new THREE.PerspectiveCamera(),
+        scale, planet.ringOrbitTime, 0, 0);
+    }
     const group = await bakeGroup(renderer, planet.params, planet.uniforms, {
+      physicalRing,
       meshRes: options.meshResolution ?? 128,
       texRes: options.textureSize ?? 1024,
       bakeLighting: !!options.bakeLighting,

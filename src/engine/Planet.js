@@ -13,11 +13,12 @@ import { ProgramWarmer } from './ProgramWarmer.js';
 import {
   DEFAULT_STAR_BODY, createStarSurfaceMaterial, validateStarShaderBody,
 } from './star.js';
-import { createGasSurfaceMaterial, createRingMaterial, createRingGeometry, GasJetTable } from './gas.js';
+import { createGasSurfaceMaterial, createRingMaterial, createRingGeometry, GasJetTable, GAS_TILT_AZIMUTH } from './gas.js';
 import { PlanetWorld } from './PlanetWorld.js';
 import { PlanetHeightSampler } from './PlanetHeightSampler.js';
 import { PlanetWeather, normalizeWeatherSystems } from './weather.js';
 import { ringDistance } from './ringField.js';
+import { PhysicalRing } from './ringRendering.ts';
 
 // ============================================================================
 // Planet — one procedural body (terrestrial planet, gas giant or star) as a
@@ -188,7 +189,7 @@ function acceptParams(patch, where) {
   return params;
 }
 
-const OPTION_KEYS = new Set(['type', 'preset', 'params', 'lightSource', 'starShader', 'name', 'terrain', 'paint']);
+const OPTION_KEYS = new Set(['type', 'preset', 'params', 'lightSource', 'starShader', 'name', 'terrain', 'paint', 'ringPhysical']);
 
 /**
  * Resolve Planet constructor options into a full parameter object:
@@ -249,6 +250,8 @@ export class Planet extends THREE.Object3D {
 
     this.cloudTime = 0;     // integrated cloud clock (cloudSpeed-scaled)
     this.ringDetail = null;
+    this._physicalRing = null;
+    this._physicalRingKey = null;
     this.ringOrbitTime = 0;
     this.ringBodySpin = 0;
     /** Regional, timed weather: systems, rain, lightning (see weather.js). */
@@ -290,6 +293,7 @@ export class Planet extends THREE.Object3D {
     }
     this._buildStar(options.starShader);
     this._buildGas();
+    if (options.ringPhysical) this.setRingDetail(options.ringPhysical.diameterMeters, options.ringPhysical.mu, options.ringPhysical);
 
     this._applySunDir();
     this._syncAtmosphere();
@@ -449,15 +453,50 @@ export class Planet extends THREE.Object3D {
   }
 
   // -------------------------------------------------------------------- gas
-  /** Enable near-ring rendering at a physical scale supplied by the host. */
-  setRingDetail(diameterMeters, mu = 0) {
+  /** Enable SI optical and particle rendering at the scale supplied by the host. */
+  setRingDetail(diameterMeters, mu = 0, options = {}) {
     this.ringDetail = Number.isFinite(diameterMeters) && diameterMeters > 0
-      ? { radiusMeters: diameterMeters / 2, mu: Number.isFinite(mu) ? Math.max(0, mu) : 0 }
+      ? { radiusMeters: diameterMeters / 2, mu: Number.isFinite(mu) ? Math.max(0, mu) : 0,
+        options: structuredClone(options) }
       : null;
+    this._physicalRingKey = null;
+    if (!this.ringDetail) this._updatePhysicalRing();
     return this;
   }
 
-  /** Simulation time and visual body spin, independent of the gas shader clock. */
+  /** The resolved SI model reflects the current authored radii and opacity. */
+  get ringPhysicalParameters() { return this._updatePhysicalRing()?.model ?? null; }
+
+  _updatePhysicalRing() {
+    const { gasRingInner, gasRingOuter, gasRingOpacity, seed, gasRingsEnabled, mode } = this.params;
+    const detail = this.ringDetail;
+    const enabled = detail && mode === 'gas' && gasRingsEnabled && gasRingInner < gasRingOuter;
+    const key = enabled ? `${gasRingInner}:${gasRingOuter}:${gasRingOpacity}:${seed}` : null;
+    if (key === this._physicalRingKey && Boolean(this._physicalRing) === Boolean(enabled)) return this._physicalRing;
+    const next = enabled ? new PhysicalRing(2 * detail.radiusMeters, detail.mu, gasRingInner, gasRingOuter,
+      gasRingOpacity, this.uniforms.uSeedOffset.value.y, detail.options) : null;
+    const previous = this._physicalRing;
+    this._physicalRing = next;
+    this._physicalRingKey = key;
+    for (const material of [this.gasMat, this.ringMat]) {
+      if (next) {
+        material.defines.PP_PHYSICAL_RINGS = 1;
+        Object.assign(material.uniforms, next.uniforms);
+      } else {
+        delete material.defines.PP_PHYSICAL_RINGS;
+        for (const uniform of Object.keys(previous?.uniforms ?? {})) delete material.uniforms[uniform];
+      }
+      if (Boolean(previous) !== Boolean(next)) material.needsUpdate = true;
+    }
+    if (Boolean(previous) !== Boolean(next)) {
+      this.ringMesh.geometry.dispose();
+      this.ringMesh.geometry = createRingGeometry(Boolean(next));
+    }
+    previous?.dispose();
+    return next;
+  }
+
+  /** Set SI simulation time and the host's visual axial rotation, in radians. */
   setRingOrbitTime(seconds, bodySpin = 0) {
     this.ringOrbitTime = seconds;
     this.ringBodySpin = bodySpin;
@@ -511,7 +550,7 @@ export class Planet extends THREE.Object3D {
   _syncGasTilt() {
     // tilt the spin axis toward the default camera's side so rings open up
     this.gasGroup.rotation.set(0, 0, 0);
-    this.gasGroup.rotateY(THREE.MathUtils.degToRad(45));
+    this.gasGroup.rotateY(GAS_TILT_AZIMUTH);
     this.gasGroup.rotateX(THREE.MathUtils.degToRad(this.params.gasTilt));
     this.gasGroup.updateMatrixWorld(true);
     this.uniforms.uGasAxis.value.set(0, 1, 0).applyQuaternion(this.gasGroup.quaternion).normalize();
@@ -1106,6 +1145,7 @@ export class Planet extends THREE.Object3D {
     this.world.dispose();
     this.paintLayers.dispose();
     this.ringMesh.geometry.dispose();
+    this._physicalRing?.dispose();
     this.gasMesh.geometry.dispose();
     this.starMesh.geometry.dispose();
     for (const m of [this.gasMat, this.ringMat, this.starSurfaceMat]) m?.dispose();

@@ -208,7 +208,7 @@ export class PlanetViewer {
       if (this.camera.near !== near) this.camera.updateProjectionMatrix();
     }
     try {
-      this._drawFrame(delta, native, ringDistance);
+      this._drawFrame(delta, native);
     } finally {
       if (this.camera.near !== near) {
         this.camera.near = near;
@@ -217,14 +217,16 @@ export class PlanetViewer {
     }
   }
 
-  _drawFrame(delta, native, ringDistance) {
+  _drawFrame(delta, native) {
     const requested = this.planet.params.renderResolution;
     const scale = native || !Number.isFinite(requested) ? 1 : THREE.MathUtils.clamp(requested, 0.25, 1);
     if (scale < 1) {
       this._upscaler ??= new RenderUpscaler();
       this.renderer.getDrawingBufferSize(this._drawingSize);
+      // Resolved geometry can enter at any range when the viewport or zoom
+      // changes. Give the ring pass a depth buffer for its fragments.
       this._upscaler.setSize(this._drawingSize.x, this._drawingSize.y, scale,
-        ringDistance < 110 * this.planet.params.radius / (this.planet.ringDetail?.radiusMeters ?? 1));
+        Boolean(this.planet.ringPhysicalParameters));
       this.planetRenderer.render(this.planet, this.camera, { target: this._upscaler.target, delta });
       // Keep the previous canvas frame while the offscreen variant compiles.
       if (this.planetRenderer.pending === 0) this._upscaler.render(this.renderer, this.planet.params.upscaler);

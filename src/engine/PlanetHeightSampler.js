@@ -60,7 +60,7 @@ const CORNERS = [
   [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1],
 ];
 
-function gnoise(x, y, z) {
+export function gnoise(x, y, z) {
   const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
   const fx = x - ix, fy = y - iy, fz = z - iz;
   const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10);

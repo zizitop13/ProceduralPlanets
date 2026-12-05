@@ -1,3 +1,6 @@
+import type { PlanetRingPhysicalOptions, RingPhysicalParameters } from './rings.js';
+export * from './rings.js';
+
 // Type declarations for procedural-planets.
 // Parameter keys live in ./params.d.ts (generated from the engine defaults).
 
@@ -174,6 +177,8 @@ export interface PlanetOptions extends PlanetParams {
   /** Custom starSurface() GLSL body (stars). */
   starShader?: string;
   name?: string;
+  /** Enable live optical and particle rings using an SI planet diameter and optional GM. */
+  ringPhysical?: PlanetRingPhysicalOptions & { diameterMeters: number; mu?: number };
 }
 
 export interface SerializedPlanet {
@@ -237,8 +242,9 @@ export class Planet extends Object3D {
   /** Shader clock in seconds (waves, star surface, gas flow). */
   time: number;
   /** Enable close gas-ring detail with a physical diameter and optional GM (m³/s²). */
-  setRingDetail(diameterMeters?: number, mu?: number): this;
-  /** Use host simulation seconds and remove the given visual axial spin from debris orbits. */
+  setRingDetail(diameterMeters?: number, mu?: number, options?: PlanetRingPhysicalOptions): this;
+  readonly ringPhysicalParameters: RingPhysicalParameters | null;
+  /** SI simulation time and optional host axial rotation to cancel in the ring frame. */
   setRingOrbitTime(seconds: number, bodySpin?: number): this;
   /** Distance in world units to an active ring band, or Infinity. */
   ringDistanceTo(position: Vector3): number;
@@ -512,6 +518,8 @@ export const DEFAULT_PARAMS: ResolvedPlanetParams;
 export const GAS_DEFAULTS: Partial<ResolvedPlanetParams>;
 export const STAR_DEFAULTS: Partial<ResolvedPlanetParams>;
 export const DEFAULT_STAR_BODY: string;
+/** Azimuth of the gas-giant tilt basis in radians. */
+export const GAS_TILT_AZIMUTH: number;
 export const PLANET_TYPES: Readonly<Record<'terrestrial' | 'planet' | 'gas' | 'star', PlanetMode>>;
 export const VERSION: string;
 

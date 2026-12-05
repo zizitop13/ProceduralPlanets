@@ -26,8 +26,18 @@ export {
   DEFAULT_PARAMS, PLANET_PRESETS, GAS_PRESETS, STAR_PRESETS,
   GAS_DEFAULTS, STAR_DEFAULTS, migrateParams,
 } from '../engine/presets.js';
+export { GAS_TILT_AZIMUTH } from '../engine/gas.js';
 export { DEFAULT_STAR_BODY } from '../engine/star.js';
 export { PARAM_DOCS } from './paramDocs.js';
 export * from '../engine/graph/index.js';
+
+export {
+  RING_DEFAULTS, RING_OPTICAL_DEPTH, RING_GAP_REFERENCES, RING_DENSITY_WAVE_DEFAULTS,
+  createRingPhysicalParameters, ringCoordinates, resonanceRadius,
+  projectedSize, detailWeight, radialRinglets, radialGap, orbitalAngularVelocity, orbitalSpeed,
+  orbitalPeriod, orbitalShear, baseOpticalDepth, ringOpticalDepth, opticalTransmission, ringSurface,
+  particleSizeDistribution, particleNumber, surfaceMassDensity, particleVerticalDistribution,
+  ringParticlePosition, generateParticlePopulation, particleLOD,
+} from '../engine/ringPhysics.js';
 
 export const VERSION = '0.5.1';

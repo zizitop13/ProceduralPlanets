@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { NOISE_UNIFORMS_GLSL, NOISE_FUNCTIONS_GLSL } from './noiseGLSL.js';
 import { TOON_GLSL, ATMOSPHERE_GLSL } from './surfaceGLSL.js';
+import { RING_OPTICS_GLSL, RING_RAY_GLSL } from './ringOpticsGLSL.js';
 
 // ============================================================================
 // Gas giant: a shader sphere (+ optional ring disc) that swaps in for the
@@ -23,6 +24,10 @@ import { TOON_GLSL, ATMOSPHERE_GLSL } from './surfaceGLSL.js';
 // ============================================================================
 
 export const GAS_OCTAVES = 5;
+export const GAS_TILT_AZIMUTH = Math.PI / 4;
+// Effective angular spread for diffuse illumination when the host sun is
+// precisely coplanar. This keeps the original gas-ring lighting calibration.
+export const RING_GRAZING_LIGHT_COSINE = 0.03;
 
 // Jet table: the zonal jet speed at each storm's latitude and at each row of
 // the vortex lattice only depends on the band layout, not on the pixel. The
@@ -65,6 +70,9 @@ uniform vec3  uGasAxis;        // world-space spin axis (tilt)
 // ring-space units so ringlets narrower than a pixel average out instead of
 // shimmering. Shared by the ring disc and the ring shadow on the planet.
 export const RING_GLSL = /* glsl */ `
+#ifdef PP_PHYSICAL_RINGS
+${RING_OPTICS_GLSL}
+#endif
 float ringGap(float u, float c, float w) {
   return 1.0 - smoothstep(0.0, w, abs(u - c)) ;
 }
@@ -106,8 +114,22 @@ float ringShadow(vec3 p) {
   float t = -dot(p, uGasAxis) / d;
   if (t <= 0.0) return 1.0;
   vec3 h = p + uSunDir * t;
-  float tau = ringDepth(length(h) / uRadius, 0.004);
-  return exp(-tau / abs(d));
+  #ifdef PP_PHYSICAL_RINGS
+    mat3 toRing = transpose(uPRRingToWorld);
+    vec3 ray = toRing * uSunDir;
+    vec3 offset = (toRing * h) * uPRScale.x - vec3(uPRScale.y, 0.0, 0.0);
+    RingPoint point = physicalCoordinates(offset.xz);
+    vec3 height = ringHeight(point);
+    offset += ray * height.x / ray.y;
+    point = physicalCoordinates(offset.xz);
+    vec3 normal = ringNormal(point, ringHeight(point));
+    vec2 dr = vec2(dFdx(point.dr), dFdy(point.dr)), da = ringAngularDerivative(point);
+    float footprint = max(length(dFdx(offset.xz)), length(dFdy(offset.xz)));
+    return physicalRingMoments(point, dr, da, footprint, vec3(1.0 / max(1e-6, abs(dot(ray, normal))), 0.0, 1.0), 1.0).x;
+  #else
+    float tau = ringDepth(length(h) / uRadius, 0.004);
+    return exp(-tau / abs(d));
+  #endif
 }
 
 vec3 ringAlbedo(float rr) {
@@ -493,6 +515,14 @@ export class GasJetTable {
 // shows through the gaps.
 // ---------------------------------------------------------------------------
 const RING_VERTEX = /* glsl */ `
+#ifdef PP_PHYSICAL_RINGS
+uniform mat4 uPRInvProj;
+varying vec3 vPhysicalRay;
+void main() {
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+  vPhysicalRay = (uPRInvProj * vec4(position.xy, 0.0, 1.0)).xyz;
+}
+#else
 uniform float uRadius;
 uniform float uGasRingInner;
 uniform float uGasRingOuter;
@@ -516,6 +546,7 @@ void main() {
   // The planet keeps its fitted near plane. The ring may extend in front of it.
   if (uRingDepthClamp) gl_Position.z = 0.0;
 }
+#endif
 `;
 
 const RING_FRAGMENT = /* glsl */ `
@@ -528,6 +559,42 @@ ${ATMOSPHERE_GLSL}
 ${GAS_UNIFORMS_GLSL}
 ${RING_GLSL}
 
+#ifdef PP_PHYSICAL_RINGS
+${RING_RAY_GLSL}
+varying vec3 vPhysicalRay;
+void main() {
+  vec3 rayView = normalize(vPhysicalRay);
+  mat3 toRing = transpose(mat3(viewMatrix) * uPRRingToWorld);
+  vec3 ray = toRing * rayView;
+  RingRay hit = intersectPhysicalRing(ray, uPRNear / max(-rayView.z, 1e-6));
+  vec2 dr = vec2(dFdx(hit.point.dr), dFdy(hit.point.dr)), da = ringAngularDerivative(hit.point);
+  vec2 displacement = ray.xz * hit.distance;
+  float footprint = max(length(dFdx(displacement)), length(dFdy(displacement)));
+  if (hit.column <= 0.0) discard;
+  vec3 sun = transpose(uPRRingToWorld) * uSunDir;
+  float incidence = dot(sun, hit.normal);
+  vec3 optical = vec3(hit.column, 1.0 / max(abs(incidence), ${RING_GRAZING_LIGHT_COSINE}), -incidence * dot(ray, hit.normal));
+  float unresolved = ringUnresolvedFraction(hit.distance, -rayView.z * hit.distance);
+  vec2 moments = physicalRingMoments(hit.point, dr, da, footprint, optical, unresolved);
+  float alpha = 1.0 - moments.x;
+  if (alpha <= 0.0) discard;
+  vec3 point = vec3(uPRScale.y, uPREye.y, 0.0) + ray * hit.distance;
+  float along = dot(point, sun);
+  float planetRadius = uRadius * uPRScale.x;
+  float lit = along > 0.0 ? 1.0 : smoothstep(0.985, 1.01, length(point - sun * along) / planetRadius);
+  float cosine = dot(sun, ray);
+  float rough = uPRTime.z;
+  float phase = 4.0 * PI * (0.75 * phaseHG(cosine, -mix(0.58, 0.30, rough)) + 0.25 * phaseHG(cosine, mix(0.78, 0.58, rough)));
+  float rr = (uPRScale.y + hit.point.dr) / planetRadius;
+  // The authored ring colour tints the linear ice without replacing the
+  // large-scale palette of an existing planet project.
+  vec3 albedo = ringAlbedo(rr) * uPRMaterial.rgb;
+  vec3 color = albedo * SUN_E * uSunIntensity * uPRMaterial.a * (lit * phase * moments.y * 0.22 + alpha * uAmbient * 0.012);
+  vec4 clip = uPRProj * vec4(rayView * (hit.distance / uPRScale.x), 1.0);
+  gl_FragDepth = clamp(0.5 + 0.5 * (clip.z / clip.w), 0.0, 1.0);
+  gl_FragColor = vec4(color, alpha);
+}
+#else
 uniform vec2 uRingFade;
 uniform bool uRingDepthClamp;
 varying vec3 vWorldPos;
@@ -584,6 +651,7 @@ void main() {
   col += alb * alpha * SUN_E * uSunIntensity * uAmbient * 0.01;
   gl_FragColor = vec4(col, alpha) * coverage;
 }
+#endif
 `;
 
 export function createRingMaterial(shared) {
@@ -606,7 +674,12 @@ export function createRingMaterial(shared) {
 }
 
 /** Unit annulus (r 1..2, in the XY plane of the geometry) for the ring disc. */
-export function createRingGeometry() {
+export function createRingGeometry(physical = false) {
+  if (physical) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+    return geometry;
+  }
   return new THREE.RingGeometry(1, 2, 256, 8);
 }
 
@@ -667,10 +740,18 @@ varying vec2 vUv;
 void main() {
   float u = vUv.x;
   float rr = mix(uGasRingInner, uGasRingOuter, u);
-  float tau = ringDepth(rr, 1.0 / ${width.toFixed(1)});
+  #ifdef PP_PHYSICAL_RINGS
+    RingPoint point = RingPoint(u * uPRScale.w - uPRScale.z, vUv.y * ringTurn);
+    vec2 dr = vec2(uPRScale.w / ${width.toFixed(1)}, 0.0), da = vec2(0.0, dFdy(vUv.y) * ringTurn);
+    float airmass = 1.0 / max(abs(dot(ringNormal(point, ringHeight(point)), vec3(0.8660254, 0.5, 0.0))), 1e-6);
+    float alpha = 1.0 - physicalRingMoments(point, dr, da,
+      max(dr.x, abs(da.y) * (uPRScale.y + point.dr)), vec3(airmass, 0.0, 1.0), 1.0).x;
+  #else
+    float tau = ringDepth(rr, 1.0 / ${width.toFixed(1)});
+    float alpha = 1.0 - exp(-tau / 0.5);
+  #endif
   vec3 alb = uGasRingColor * mix(0.55, 1.0, smoothstep(0.1, 0.35, u))
            * (1.0 + gnoise(vec3(u * 9.0, uSeedOffset.z * 0.03, 2.0)) * 0.25);
-  float alpha = 1.0 - exp(-tau / 0.5);
   gl_FragColor = vec4(clamp(alb, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
 }
 `;

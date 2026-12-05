@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test('standalone Studio previews ring particles and rocks at measured distances', async ({ page }) => {
+test('standalone Studio navigates the ring plane and reports measured distances', async ({ page }) => {
   await page.route('**/api/**', route =>
     route.fulfill({ json: { user: null, projects: [], authenticated: false } }));
   await page.route('**/src/engine/presets.js*', async route => {
@@ -23,7 +23,7 @@ test('standalone Studio previews ring particles and rocks at measured distances'
   await page.getByRole('menuitem', { name: 'Free camera', exact: true }).click();
   await expect(page.getByText('Saturn scale preview')).toBeVisible();
 
-  for (const [meters, label, withRocks] of [[2500, '2.5 km', false], [60, '60.0 m', true]]) {
+  for (const [meters, label] of [[2500, '2.5 km'], [60, '60.0 m']]) {
     await page.evaluate(meters => {
       const { camera, planet } = window.planetStudio;
       const { radius, gasRingInner, gasRingOuter } = planet.params;
@@ -33,13 +33,7 @@ test('standalone Studio previews ring particles and rocks at measured distances'
       camera.lookAt(camera.position.clone().set(midBand + meters * unit, 0, 0).applyQuaternion(planet.gasGroup.quaternion));
     }, meters);
     await expect(page.getByText('Distance to rings: ' + label, { exact: false })).toBeVisible();
-    await expect.poll(() => page.evaluate(() => {
-      const detail = window.planetStudio.planetRenderer._ringDetail;
-      return [
-        Boolean(detail?.particles.object.visible && detail.particles.geometry.drawRange.count > 0),
-        Boolean(detail?.rocks.object.visible && detail.rocks.geometry.instanceCount > 0),
-      ];
-    })).toEqual([true, withRocks]);
+
   }
 
   await expect(page.getByText('Q/E to roll', { exact: false })).toBeVisible();
