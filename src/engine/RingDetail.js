@@ -5,9 +5,9 @@ import {
   chunkOpticalDepthBound,
   generateParticleCandidates,
   hash01,
+  hashPair,
   mix,
   orbitalAngularVelocity,
-  particleOrbitalAngle,
   PARTICLE_LOD_THRESHOLDS,
   ringOpticalDepth,
   ringSurface,
@@ -17,89 +17,111 @@ import {
 } from './ringPhysics.js';
 
 // The continuous slab retains material outside the per-bin geometry budget.
-const candidatesPerFrame = 48_000;
+const candidatesPerFrame = 24_000;
 const candidatesPerChunk = 24;
 const maxCachedChunks = 6000;
-const variants = 32;
+const variants = 8;
+const visiblePixels = PARTICLE_LOD_THRESHOLDS[0];
+const meshPixels = 24;
+const detailedMeshPixels = 100;
+// Subpixel grains are already integrated into the optical slab. A sparse
+// sample gives their light a visible texture around and beyond the ship.
+const dustRange = 10_000;
+const dustCell = 150;
+// Includes the largest possible stretching and noise in particleGeometry.
+const rockBound = 2;
 const flatOrigin = new THREE.Vector3();
+const ICE_LIGHT = /* glsl */ `
+${TONEMAP_GLSL}
+uniform vec3 uSunView, uIceColor;
+uniform float uAlbedo, uRoughness, uSunIntensity, uAmbient, uExposure, uRingOutput;
+vec3 iceColor(float light, float tint) {
+  vec3 color = uIceColor * (0.85 + 0.30 * tint) * uAlbedo * uSunIntensity * uExposure
+    * (light + uAmbient * 0.08);
+  if (uRingOutput != 1.0) color = aces(color * 0.85);
+  if (uRingOutput == 0.0) color = linearToSrgb(color);
+  return color;
+}
+`;
+
 const VERTEX = /* glsl */ `
 #include <common>
 #include <logdepthbuf_pars_vertex>
 uniform mat4 uRingToView;
 uniform float uUnitsPerMetre, uPixelScale;
-attribute vec4 aIce; // radius (m), sprite type, stellar light, material sample
-#ifndef ICE_SPRITE
+attribute vec3 aIce; // radius (m), stellar light, material sample
+#ifdef ICE_SPRITE
+${ICE_LIGHT}
+attribute vec2 aDust; // apparent diameter (px) and opacity for distant grains
+varying vec3 vColor;
+varying float vDiameter;
+varying float vPointSize;
+varying float vOpacity;
+#else
 attribute vec3 aCentre;
 attribute vec4 aRotation;
 varying vec3 vNormal;
-#endif
-varying vec4 vIce;
+varying vec2 vLight;
 varying vec3 vViewCentre;
-varying float vDiameter;
-varying float vPointSize;
 vec3 rotateIce(vec3 p, vec4 q) { return p + 2.0 * cross(q.xyz, cross(q.xyz, p) + q.w * p); }
+#endif
 void main() {
   #ifdef ICE_SPRITE
-    vec3 centre = position, offset = centre;
-  #else
-    vec3 centre = aCentre, offset = centre + aIce.x * rotateIce(position, aRotation);
-    vNormal = mat3(uRingToView) * rotateIce(normal, aRotation) / uUnitsPerMetre;
-  #endif
-  vIce = aIce;
-  vViewCentre = (uRingToView * vec4(centre, 1.0)).xyz;
-  vec4 viewOffset = uRingToView * vec4(offset, 1.0);
-  gl_Position = projectionMatrix * viewOffset;
-  vDiameter = uPixelScale * (2.0 * aIce.x) * uUnitsPerMetre / max(-vViewCentre.z, 1e-12);
-  vPointSize = max(2.0, vDiameter + 1.0);
-  #ifdef ICE_SPRITE
+    vec4 viewOffset = uRingToView * vec4(position, 1.0);
+    vDiameter = uPixelScale * (2.0 * aIce.x) * uUnitsPerMetre / max(-viewOffset.z, 1e-12);
+    // Keep nearby rocks at their projected size and make the distant spots finer.
+    float distance = length(viewOffset.xyz) / uUnitsPerMetre;
+    float shrink = smoothstep(100.0, 500.0, distance)
+      * (1.0 - smoothstep(8.0, ${(0.8 * meshPixels).toFixed(1)}, vDiameter));
+    vDiameter *= mix(1.0, mix(0.42, 0.9, aIce.z * aIce.z), shrink);
+    vDiameter = max(vDiameter, aDust.x);
+    vOpacity = aDust.x > 0.0 ? aDust.y : 1.0;
+    vPointSize = max(2.0, vDiameter + 1.0);
     gl_PointSize = vPointSize;
+    // Evaluate the integrated spherical phase once per spot.
+    float diffuse = 0.25 * (1.0 + dot(uSunView, normalize(-viewOffset.xyz)));
+    vColor = iceColor(diffuse * aIce.y, aIce.z);
+  #else
+    vec3 offset = aCentre + aIce.x * rotateIce(position, aRotation);
+    vec4 viewOffset = uRingToView * vec4(offset, 1.0);
+    vViewCentre = (uRingToView * vec4(aCentre, 1.0)).xyz;
+    vNormal = mat3(uRingToView) * rotateIce(normal, aRotation) / uUnitsPerMetre;
+    vLight = aIce.yz;
   #endif
+  gl_Position = projectionMatrix * viewOffset;
   #include <logdepthbuf_vertex>
 }
 `;
 
 const FRAGMENT = /* glsl */ `
 #include <logdepthbuf_pars_fragment>
-${TONEMAP_GLSL}
-uniform vec3 uSunView, uIceColor;
-uniform float uAlbedo, uRoughness, uSunIntensity, uAmbient, uExposure, uRingOutput;
-varying vec4 vIce;
-varying vec3 vViewCentre;
+#ifdef ICE_SPRITE
+varying vec3 vColor;
 varying float vDiameter;
 varying float vPointSize;
-#ifndef ICE_SPRITE
+varying float vOpacity;
+#else
+${ICE_LIGHT}
 varying vec3 vNormal;
+varying vec2 vLight;
+varying vec3 vViewCentre;
 #endif
 void main() {
-  vec3 view = normalize(-vViewCentre);
-  float alpha = 1.0;
   #ifdef ICE_SPRITE
-    vec2 pixels = (gl_PointCoord - 0.5) * vec2(vPointSize, -vPointSize);
-    float r = length(pixels);
+    vec2 pixels = (gl_PointCoord - 0.5) * vPointSize;
     float radiusPx = 0.5 * vDiameter;
-    alpha = radiusPx < 0.5 ? min(1.0, 3.14159265 * radiusPx * radiusPx)
+    float alpha = radiusPx < 0.5 ? 3.14159265 * radiusPx * radiusPx
       * max(0.0, 1.0 - abs(pixels.x)) * max(0.0, 1.0 - abs(pixels.y))
-      : 1.0 - smoothstep(radiusPx - 0.5, radiusPx + 0.5, r);
+      : 1.0 - smoothstep(radiusPx - 0.5, radiusPx + 0.5, length(pixels));
     if (alpha <= 0.0) discard;
-    vec2 uv = pixels / max(radiusPx, 1e-4);
-    vec3 normal = normalize(vec3(uv, sqrt(max(1.0 - dot(uv, uv), 0.0))));
-    // The sub-pixel sprite integrates the spherical phase function instead
-    // of projecting a noisy normal onto a fragment smaller than one pixel.
-    float diffuse = mix(0.25 * (1.0 + dot(uSunView, view)), max(dot(normal, uSunView), 0.0), vIce.y);
+    gl_FragColor = vec4(vColor, alpha * vOpacity);
   #else
     vec3 normal = normalize(vNormal);
     float diffuse = max(dot(normal, uSunView), 0.0);
+    vec3 halfway = normalize(normalize(-vViewCentre) + uSunView + vec3(1e-6));
+    float specular = (1.0 - uRoughness) * 0.15 * pow(max(dot(normal, halfway), 0.0), mix(64.0, 4.0, uRoughness));
+    gl_FragColor = vec4(iceColor((diffuse + specular) * vLight.x, vLight.y), 1.0);
   #endif
-  vec3 halfway = normalize(view + uSunView + vec3(1e-6));
-  float specular = (1.0 - uRoughness) * 0.15 * pow(max(dot(normal, halfway), 0.0), mix(64.0, 4.0, uRoughness));
-  #ifdef ICE_SPRITE
-    specular *= vIce.y;
-  #endif
-  vec3 color = uIceColor * (0.85 + 0.30 * vIce.w) * uAlbedo * uSunIntensity * uExposure
-    * ((diffuse + specular) * vIce.z + uAmbient * 0.08);
-  if (uRingOutput != 1.0) color = aces(color * 0.85);
-  if (uRingOutput == 0.0) color = linearToSrgb(color);
-  gl_FragColor = vec4(color, alpha);
   #include <logdepthbuf_fragment>
 }
 `;
@@ -182,8 +204,9 @@ function ensureCapacity(batch) {
   };
   // Keep the vertex data of the instanced shape when increasing capacity.
   grow(batch.instanced ? 'aCentre' : 'position', 3);
-  grow('aIce', 4);
+  grow('aIce', 3);
   if (batch.instanced) grow('aRotation', 4);
+  else grow('aDust', 2);
 }
 
 function commitBatch(batch) {
@@ -192,7 +215,7 @@ function commitBatch(batch) {
   if (instanced) geometry.instanceCount = count;
   else geometry.setDrawRange(0, count);
   if (!count) return;
-  for (const name of instanced ? ['aCentre', 'aIce', 'aRotation'] : ['position', 'aIce']) {
+  for (const name of instanced ? ['aCentre', 'aIce', 'aRotation'] : ['position', 'aIce', 'aDust']) {
     const attr = geometry.getAttribute(name);
     attr.clearUpdateRanges?.();
     if (attr.addUpdateRange) attr.addUpdateRange(0, count * attr.itemSize);
@@ -206,9 +229,9 @@ function commitBatch(batch) {
 
 const nearestPoint = (r, p) => Math.max(p.innerRadius, Math.min(p.outerRadius, r));
 
-// Query physical polar chunks intersecting a sphere. Keplerian shear is used
-// for the angular search, with the exact edge rates bounding all initial
-// longitudes on a row. Chunks wrap at the meridian and retain their IDs.
+// Each narrow radial row orbits at its midpoint's Keplerian rate. Adjacent
+// rows shear, but a chunk stays coherent and can be found after any number
+// of orbits without scanning its entire history of displaced candidates.
 function eachChunk(r, theta, reach, size, seconds, p, visit) {
   const first = Math.max(0, Math.floor((r - reach - p.innerRadius) / size));
   const last = Math.min(
@@ -221,29 +244,23 @@ function eachChunk(r, theta, reach, size, seconds, p, visit) {
       r2 = Math.min(p.outerRadius, r1 + size);
     const sectors = Math.max(1, Math.round((TAU * (r1 + r2)) / (2 * size))),
       angle = TAU / sectors;
-    const phase1 = orbitalAngularVelocity(r1, p) * seconds,
-      phase2 = orbitalAngularVelocity(r2, p) * seconds;
-    const start = Math.floor(
-      (theta - wrapAngle(0.5 * (phase1 + phase2)) - thetaReach - 0.5 * Math.abs(phase1 - phase2)) /
-        angle,
-    );
-    const count = Math.min(
-      sectors,
-      Math.ceil((2 * thetaReach + Math.abs(phase1 - phase2)) / angle) + 2,
-    );
+    const phase = wrapAngle(orbitalAngularVelocity((r1 + r2) * 0.5, p) * seconds);
+    const firstAngle = theta - phase - thetaReach;
+    const start = Math.floor(firstAngle / angle);
+    const count = Math.min(sectors, Math.ceil((firstAngle + 2 * thetaReach) / angle) - start);
     for (let j = 0; j < count; j++) {
       const angularIndex = (((start + j) % sectors) + sectors) % sectors;
-      if (
-        !visit({
+      visit(
+        {
           r1,
           r2,
           radialIndex,
           angularIndex,
           theta1: angularIndex * angle,
           theta2: (angularIndex + 1) * angle,
-        })
-      )
-        return;
+        },
+        phase,
+      );
     }
   }
 }
@@ -276,6 +293,9 @@ export class RingDetail {
     this.sun = new THREE.Vector3();
     this.offset = new THREE.Vector3();
     this.view = new THREE.Vector3();
+    this.frustum = new THREE.Frustum();
+    this.projection = new THREE.Matrix4();
+    this.chunkBounds = new THREE.Sphere();
     this.rotation = new THREE.Quaternion();
     this.inverseTilt = new THREE.Quaternion();
     this.euler = new THREE.Euler();
@@ -302,13 +322,15 @@ export class RingDetail {
 
   candidates(chunk, bin, model) {
     const key = `${bin.index}:${chunk.radialIndex}:${chunk.angularIndex}`;
-    let list = this.cache.get(key);
-    if (list) {
-      this.cache.delete(key);
-    } else {
-      list = generateParticleCandidates(chunk, bin, model);
-      if (this.cache.size === maxCachedChunks) this.cache.delete(this.cache.keys().next().value);
+    const cached = this.cache.get(key);
+    if (cached) return cached;
+    if (this.cache.size === maxCachedChunks) {
+      // Evict old chunks together so cache lookups stay read-only and
+      // long flights do not rescan deleted keys on each insertion.
+      const oldest = this.cache.keys();
+      for (let i = 0; i < maxCachedChunks / 8; i++) this.cache.delete(oldest.next().value);
     }
+    const list = generateParticleCandidates(chunk, bin, model);
     this.cache.set(key, list);
     return list;
   }
@@ -335,7 +357,7 @@ export class RingDetail {
     const active = p.bins.filter((bin) => maxDistance(bin) > distance);
     for (const bin of physical.uPRBins.value) bin.w = 0;
     this.present = false;
-    if (!active.length) return;
+    if (!active.length && distance >= dustRange) return;
     if (p !== this.model) {
       this.cache.clear();
       this.model = p;
@@ -352,6 +374,9 @@ export class RingDetail {
       .setPosition(0, 0, 0);
     u.uRingToView.value.elements[15] = 1;
     const units = this.view.setFromMatrixColumn(u.uRingToView.value, 0).length();
+    this.frustum.setFromProjectionMatrix(
+      this.projection.multiplyMatrices(host.projectionMatrix, u.uRingToView.value),
+    );
     u.uUnitsPerMetre.value = units;
     u.uSunView.value.copy(this.sun).transformDirection(u.uRingToView.value);
     u.uIceColor.value.fromArray(p.iceColor);
@@ -364,11 +389,28 @@ export class RingDetail {
     camera.projectionMatrix.copy(host.projectionMatrix);
     camera.projectionMatrixInverse.copy(host.projectionMatrixInverse);
     camera.far = host.far;
-    const budget = candidatesPerFrame / active.length;
+    const budget = candidatesPerFrame / Math.max(1, active.length);
     const cos = Math.cos(theta),
       sin = Math.sin(theta);
     for (const batch of this.rocks.values()) batch.count = 0;
     this.sprites.count = 0;
+    this.chunkBounds.center.y = -eye.y;
+    const frame = {
+      model: p,
+      eyeHeight: eye.y,
+      eyeRadius: r,
+      eyeTheta: theta,
+      cos,
+      sin,
+      seconds,
+      focal,
+      projection,
+      units,
+      clipNear: host.near / units,
+      horizontalMargin: Math.hypot(projection[0], 1 + Math.abs(projection[8])),
+      verticalMargin: Math.hypot(projection[5], 1 + Math.abs(projection[9])),
+      planetRadius: planet.ringDetail.radiusMeters,
+    };
     for (const bin of active) {
       const size = Math.sqrt(candidatesPerChunk / Math.max(1e-16, p.maxBase * bin.numberPerDepth));
       const local = chunkOpticalDepthBound(
@@ -376,69 +418,67 @@ export class RingDetail {
         Math.min(p.outerRadius, insideRadius + size),
         p,
       );
-      const spread = Math.abs(seconds) * 1.5 * orbitalAngularVelocity(insideRadius, p);
       const density = Math.max(1e-16, local * bin.numberPerDepth);
-      const reachByBudget =
-        Math.sqrt(budget / (Math.PI * density) + (size * 0.5) ** 2) / Math.sqrt(1 + 0.15 * spread);
+      // Limit the search by both the local population estimate and the
+      // number of chunks. This keeps work bounded across dense bands
+      // without turning an entire size bin off at a boundary.
+      const maxChunkReach = 0.5 * size * (Math.sqrt((4 * budget) / candidatesPerChunk) - 2);
+      const reachByBudget = Math.min(maxChunkReach, Math.sqrt(budget / (Math.PI * density)));
       const radius = Math.min(maxDistance(bin), Math.hypot(reachByBudget, vertical));
       if (radius <= distance) continue;
       const reach = Math.sqrt(Math.max(0, radius ** 2 - vertical ** 2));
       physical.uPRBins.value[bin.index].w = radius;
-      let visited = 0;
-      eachChunk(r, theta, reach, size, seconds, p, () => {
-        // If a sharp density boundary or extreme orbital shear exceeds the
-        // conservative cap, return the whole bin to the slab for this frame.
-        if (++visited > Math.max(80, (8 * budget) / candidatesPerChunk)) return false;
-        return true;
-      });
-      if (visited > Math.max(80, (8 * budget) / candidatesPerChunk)) {
-        physical.uPRBins.value[bin.index].w = 0;
-        continue;
-      }
-      eachChunk(r, theta, reach, size, seconds, p, (chunk) => {
+      eachChunk(r, theta, reach, size, seconds, p, (chunk, phase) => {
+        if (!this.chunkVisible(chunk, phase, frame, rockBound * bin.max)) return;
         for (const candidate of this.candidates(chunk, bin, p)) {
-          this.put(
-            candidate,
-            p,
-            eye,
-            r,
-            theta,
-            cos,
-            sin,
-            seconds,
-            radius,
-            focal,
-            projection,
-            host.near / units,
-            planet.ringDetail.radiusMeters,
-          );
+          this.put(candidate, phase, radius, frame);
         }
-        return true;
+      });
+    }
+    if (distance < dustRange) {
+      const reach = Math.sqrt(dustRange ** 2 - vertical ** 2);
+      eachChunk(r, theta, reach, dustCell, seconds, p, (chunk, phase) => {
+        if (!this.chunkVisible(chunk, phase, frame, 0)) return;
+        const id = hashPair(hashPair(p.seed ^ 0x58f38ded, chunk.radialIndex), chunk.angularIndex);
+        this.put({
+          particleId: id,
+          initialOrbitalPosition: {
+            r: mix(chunk.r1, chunk.r2, hash01(id, 1)),
+            theta: mix(chunk.theta1, chunk.theta2, hash01(id, 2)),
+          },
+          radius: 0,
+          verticalOffset: p.scaleHeight * mix(-2, 2, hash01(id, 3)),
+          materialSeed: id,
+        }, phase, dustRange, frame, true);
       });
     }
     commitBatch(this.sprites);
-    for (const batch of this.rocks.values()) commitBatch(batch);
-    this.present =
-      this.sprites.count > 0 || [...this.rocks.values()].some((batch) => batch.count > 0);
+    this.present = this.sprites.count > 0;
+    for (const batch of this.rocks.values()) {
+      commitBatch(batch);
+      this.present ||= batch.count > 0;
+    }
   }
 
-  put(
-    particle,
-    p,
-    eye,
-    eyeRadius,
-    eyeTheta,
-    cos,
-    sin,
-    seconds,
-    range,
-    focal,
-    projection,
-    clipNear,
-    planetRadius,
-  ) {
+  chunkVisible(chunk, phase, frame, padding) {
+    const { eyeRadius, eyeTheta, cos, sin, model } = frame;
+    const radius = (chunk.r1 + chunk.r2) * 0.5;
+    const angle = wrapAngle((chunk.theta1 + chunk.theta2) * 0.5 + phase - eyeTheta);
+    const radial = radius - eyeRadius - 2 * radius * Math.sin(0.5 * angle) ** 2;
+    const tangent = radius * Math.sin(angle);
+    const { center } = this.chunkBounds;
+    center.x = radial * cos - tangent * sin;
+    center.z = radial * sin + tangent * cos;
+    const halfArc = 0.5 * chunk.r2 * (chunk.theta2 - chunk.theta1);
+    this.chunkBounds.radius =
+      Math.hypot(0.5 * (chunk.r2 - chunk.r1) + halfArc, model.halfThickness) + padding;
+    return this.frustum.intersectsSphere(this.chunkBounds);
+  }
+
+  put(particle, phase, range, frame, dust = false) {
+    const { model: p, eyeHeight, eyeRadius, eyeTheta, cos, sin, seconds } = frame;
     const { r } = particle.initialOrbitalPosition;
-    const theta = particleOrbitalAngle(particle, seconds),
+    const theta = wrapAngle(particle.initialOrbitalPosition.theta + phase),
       a = wrapAngle(theta - eyeTheta);
     const radial = r - eyeRadius - 2 * r * Math.sin(0.5 * a) ** 2,
       tangent = r * Math.sin(a);
@@ -448,32 +488,44 @@ export class RingDetail {
     )
       return;
     const surface = ringSurface(r, theta, seconds, p);
-    const h = surface.height + particle.verticalOffset - eye.y;
+    const height = surface.height + particle.verticalOffset;
+    const h = height - eyeHeight;
     const distance = Math.hypot(radial, tangent, h);
     const rangeWeight = 1 - smoothstep(0.8 * range, range, distance);
-    if (hash01(particle.particleId, 72) >= rangeWeight) return;
+    const dustOpacity = dust ? rangeWeight * smoothstep(100, 450, distance) : 0;
+    if (dust ? dustOpacity <= 0 : hash01(particle.particleId, 72) >= rangeWeight) return;
     this.offset.set(radial * cos - tangent * sin, h, radial * sin + tangent * cos);
     const view = this.view.copy(this.offset).applyMatrix4(this.uniforms.uRingToView.value);
-    const depth = -view.z / this.uniforms.uUnitsPerMetre.value;
-    if (depth <= clipNear) return;
-    const width = particle.radius * this.uniforms.uUnitsPerMetre.value * 1.5;
+    const { clipNear, focal, horizontalMargin, planetRadius, projection, units, verticalMargin } =
+      frame;
+    const depth = -view.z / units;
+    const bound = rockBound * particle.radius;
+    if (depth + bound <= clipNear) return;
+    const width = bound * units;
     if (
-      Math.abs(view.x * projection[0] + view.z * projection[8]) > -view.z + width * projection[0] ||
-      Math.abs(view.y * projection[5] + view.z * projection[9]) > -view.z + width * projection[5]
+      Math.abs(view.x * projection[0] + view.z * projection[8]) >
+        -view.z + width * horizontalMargin ||
+      Math.abs(view.y * projection[5] + view.z * projection[9]) > -view.z + width * verticalMargin
     )
       return;
-    const diameter = (2 * particle.radius * focal) / depth;
+    const diameter = (2 * particle.radius * focal) / Math.max(clipNear, depth);
     const threshold = hash01(particle.particleId, 18);
-    let level = 0;
-    for (const value of PARTICLE_LOD_THRESHOLDS) {
-      if (threshold >= smoothstep(0.8 * value, 1.2 * value, diameter)) break;
-      level++;
-    }
-    if (!level) return;
+    const reachesNear = depth - bound <= clipNear;
+    if (
+      !dust && !reachesNear &&
+      threshold >= smoothstep(0.8 * visiblePixels, 1.2 * visiblePixels, diameter)
+    )
+      return;
     const tau = ringOpticalDepth(r, theta, seconds, p);
-    if (particle.mark >= tau) return;
-    const shadow = this.stellarLight(particle, p, r, h + eye.y, theta, surface, tau, planetRadius);
-    const batch = level <= 2 ? this.sprites : this.batch(level - 2, particle.shapeSeed);
+    if (dust ? threshold >= 1 - Math.exp(-18 * tau) : particle.mark >= tau) return;
+    const shadow = this.stellarLight(particle, p, r, height, theta, surface, tau, planetRadius);
+    // A point vanishes when its centre crosses the near plane. Keep the
+    // actual mesh when its visible surface can straddle that plane.
+    const mesh =
+      !dust && (reachesNear || threshold < smoothstep(0.8 * meshPixels, 1.2 * meshPixels, diameter));
+    const subdivision =
+      threshold < smoothstep(0.8 * detailedMeshPixels, 1.2 * detailedMeshPixels, diameter) ? 2 : 1;
+    const batch = mesh ? this.batch(subdivision, particle.shapeSeed) : this.sprites;
     ensureCapacity(batch);
     const index = batch.count++;
     batch.geometry
@@ -481,16 +533,13 @@ export class RingDetail {
       .setXYZ(index, this.offset.x, this.offset.y, this.offset.z);
     batch.geometry
       .getAttribute('aIce')
-      .setXYZW(
-        index,
-        particle.radius,
-        level === 2 ? 1 : 0,
-        shadow,
-        particle.materialSeed / 2 ** 32,
-      );
+      .setXYZ(index, particle.radius, shadow, particle.materialSeed / 2 ** 32);
     if (batch.instanced) {
       const q = this.rotation.setFromEuler(this.euler.set(...particle.rotation));
       batch.geometry.getAttribute('aRotation').setXYZW(index, q.x, q.y, q.z, q.w);
+    } else {
+      const size = dust ? mix(0.38, 0.82, hash01(particle.particleId, 4) ** 2) : 0;
+      batch.geometry.getAttribute('aDust').setXY(index, size, dustOpacity * 0.85);
     }
   }
 

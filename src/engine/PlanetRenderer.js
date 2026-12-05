@@ -115,6 +115,7 @@ export class PlanetRenderer {
     this._proxy = new THREE.PerspectiveCamera();
     this._proxy.matrixAutoUpdate = false;
     this._proxy.matrixWorldAutoUpdate = false;
+    this._ringFocusView = new THREE.Vector3();
     this._rect = new THREE.Vector4();
     this._list = [];
     this._entries = [];
@@ -164,9 +165,9 @@ export class PlanetRenderer {
    * Draw every visible Planet found in `planets` (a scene / object to
    * traverse, a Planet, or an array of Planets) as seen by `camera`.
    * Call it after rendering your own opaque scene into the same target.
-   * options: { target (default: the renderer's current target), delta (s) }
+   * options: { target (default: current target), delta (s), ringFocus (world position) }
    */
-  render(planets, camera, { target, delta } = {}) {
+  render(planets, camera, { target, delta, ringFocus } = {}) {
     const r = this.renderer;
     this.info.pending = 0;
     this.info.impostors = 0;
@@ -243,7 +244,7 @@ export class PlanetRenderer {
       const impostors = this._pickImpostors(drawn, camera, out);
       drawn.forEach(({ p, px }, i) => {
         if (impostors.has(p)) this._drawImpostor(p, camera, out);
-        else this._renderPlanet(p, camera, out, i === 0 && opt.background === 'stars', px);
+        else this._renderPlanet(p, camera, out, i === 0 && opt.background === 'stars', px, ringFocus);
       });
       this._impostors?.sweep(this._frame - 120);
     } finally {
@@ -317,7 +318,7 @@ export class PlanetRenderer {
     return out;
   }
 
-  _renderPlanet(planet, camera, target, opaque, screenPx = Infinity) {
+  _renderPlanet(planet, camera, target, opaque, screenPx = Infinity, ringFocus) {
     const r = this.renderer;
     const pipe = this.pipeline;
     const opt = this.options;
@@ -362,9 +363,12 @@ export class PlanetRenderer {
       uRingFade.value.set(0, 0);
       if (ring) {
         const metresPerUnit = planet.ringDetail.radiusMeters / p.radius;
+        const metresPerWorldUnit = metresPerUnit / planet.matrixWorld.getMaxScaleOnAxis();
         const focalPixels = 0.5 * pipe.width * camera.projectionMatrix.elements[0];
-        const near = camera.near * metresPerUnit / planet.matrixWorld.getMaxScaleOnAxis();
-        ring.prepare(camLocal, planet.gasGroup.quaternion, px, metresPerUnit, planet.ringOrbitTime, focalPixels, near, planet.ringBodySpin);
+        const near = camera.near * metresPerWorldUnit;
+        const focusView = ringFocus && this._ringFocusView.copy(ringFocus)
+          .applyMatrix4(camera.matrixWorldInverse).multiplyScalar(metresPerWorldUnit);
+        ring.prepare(camLocal, planet.gasGroup.quaternion, px, metresPerUnit, planet.ringOrbitTime, focalPixels, near, planet.ringBodySpin, focusView);
         this._ringDetail.prepare(planet, ring, camera, pipe.width, focalPixels, planet.ringOrbitTime);
       }
     } else {

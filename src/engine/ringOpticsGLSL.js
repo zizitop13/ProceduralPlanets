@@ -5,6 +5,10 @@ import {
   RINGLET_WAVELENGTH,
   RING_OPTICAL_DEPTH,
   RING_STRUCTURE_LIMITS,
+  RING_TRACK_CLEAR_HALF_WIDTH,
+  RING_TRACK_EDGE,
+  RING_TRACK_MEAN,
+  RING_TRACK_SPACING,
 } from './ringPhysics.js';
 
 // The GPU mirror consumes the resolved SI model and the very same Poisson
@@ -32,6 +36,7 @@ uniform mat4 uPRProj, uPRInvProj;
 uniform float uPRFocalPx;
 uniform float uPRNear;
 uniform float uPRRingletCycles[${RINGLET_LEVELS}];
+uniform vec2 uPRTrackAnchor;  // radial track index and remainder at the anchor
 uniform float uPRWakeRow, uPRWakeWidth;
 
 uniform int uPRGapCount, uPRRegionCount, uPRWaveCount, uPRBendCount, uPRMoonCount, uPRStrawCount, uPRBinCount;
@@ -178,10 +183,25 @@ float ringGapAt(float dr, vec3 gap) {
   return 1.0 - gap.z * exp(-0.69314718056 * (x * x) * (x * x));
 }
 
+float ringTrackDensity(float dr, vec2 derivative) {
+  const float spacing = ${RING_TRACK_SPACING.toFixed(1)};
+  const float clearWidth = ${RING_TRACK_CLEAR_HALF_WIDTH.toFixed(1)};
+  const float edge = ${RING_TRACK_EDGE.toFixed(1)};
+  float detail = 1.0 - smoothstep(edge, spacing * 0.5, abs(derivative.x) + abs(derivative.y));
+  if (detail <= 0.0) return 1.0;
+  float offset = uPRTrackAnchor.y + dr;
+  float cell = floor(offset / spacing);
+  uint id = uint(max(0.0, uPRTrackAnchor.x + cell));
+  float centre = spacing * mix(0.28, 0.72, ringHash01(uPRSeed ^ 0x7f4a7c15u, id));
+  float distance = abs(offset - cell * spacing - centre);
+  float track = smoothstep(clearWidth, clearWidth + edge, distance) / ${RING_TRACK_MEAN};
+  return mix(1.0, track, detail);
+}
+
 float physicalDepth(RingPoint p, vec2 radialDerivative, vec2 angularDerivative, float footprint, int sampleIndex) {
   float base = physicalBase(p.dr);
   if (base == 0.0) return 0.0;
-  float depth = base * physicalRinglets(p, radialDerivative, sampleIndex);
+  float depth = base * ringTrackDensity(p.dr, radialDerivative) * physicalRinglets(p, radialDerivative, sampleIndex);
   float coverage = 0.0;
   for (int i = 0; i < uPRWaveCount; i++) {
     vec4 config = uPRWave[i], phaseConfig = uPRWavePhase[i];

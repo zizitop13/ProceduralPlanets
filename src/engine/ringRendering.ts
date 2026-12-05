@@ -21,7 +21,9 @@ import {
   RINGLET_LEVELS,
   RINGLET_WAVELENGTH,
   RING_STRUCTURE_LIMITS,
+  RING_TRACK_SPACING,
   SATURN_GM,
+  smoothstep,
   surfaceMassDensity,
   TAU,
   UINT_RANGE,
@@ -141,7 +143,9 @@ export class PhysicalRing {
       uPRInvProj: uniform(new Matrix4()),
       uPRFocalPx: uniform(0),
       uPRNear: uniform(0),
+      uPRFocus: uniform(new Vector4(0, 0, 0, 1)),
       uPRRingletCycles: uniform(new Float32Array(RINGLET_LEVELS)),
+      uPRTrackAnchor: uniform(new Vector2()),
       uPRGapCount: uniform(model.gaps.length),
       uPRRegionCount: uniform(model.regions.length),
       uPRWaveCount: uniform(model.densityWaves.length),
@@ -205,6 +209,7 @@ export class PhysicalRing {
     focalPixels: number,
     nearDistanceMeters: number,
     bodySpin = 0,
+    focusViewMeters?: Vector3,
   ) {
     const u = this.uniforms,
       p = this.model;
@@ -237,8 +242,17 @@ export class PhysicalRing {
     u.uPRInvProj.value.copy(camera.projectionMatrixInverse);
     u.uPRFocalPx.value = focalPixels;
     u.uPRNear.value = nearDistanceMeters;
+    u.uPRFocus.value.w = 1;
+    if (focusViewMeters) {
+      const distance = focusViewMeters.length();
+      const haze = 0.08 * smoothstep(1000, 2000, distance);
+      const coverage = haze + (1 - haze) * smoothstep(2000, 3000, distance);
+      u.uPRFocus.value.set(focusViewMeters.x, focusViewMeters.y, focusViewMeters.z, coverage);
+    }
     for (let i = 0; i < RINGLET_LEVELS; i++)
       u.uPRRingletCycles.value[i] = fract(radialOffset / (RINGLET_WAVELENGTH * 2 ** -i));
+    const track = Math.floor(radialOffset / RING_TRACK_SPACING);
+    u.uPRTrackAnchor.value.set(track, radialOffset - track * RING_TRACK_SPACING);
     const chart = radialOffset / p.wake.radialChartWidth;
     u.uPRWakeChart.value.x = (chart - Math.floor(chart)) * p.wake.radialChartWidth;
     u.uPRWakeRow.value = Math.floor(chart) & 1;

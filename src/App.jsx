@@ -105,6 +105,7 @@ const ICONS = {
 export default function App({
   project,
   physicalDiameterMeters,
+  inspectionLight = false,
   landingMode = false,
   suspended = false,
   onExplore,
@@ -232,6 +233,11 @@ export default function App({
     if (suspended) engine.stop();
     else engine.start();
   }, [suspended, booted]);
+
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (booted && engine) engine.uniforms.uInspectionLight.value = inspectionLight ? 1 : 0;
+  }, [booted, inspectionLight]);
 
   useEffect(() => {
     if (booted) {

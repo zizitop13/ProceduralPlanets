@@ -21,6 +21,7 @@ uniform float uToonBands;
 uniform float uToonSoftness;
 uniform float uSunIntensity;
 uniform float uAmbient;
+uniform float uInspectionLight;
 uniform vec3  uSunDir;
 
 // Quantize a diffuse term into hard cartoon bands.
@@ -107,7 +108,7 @@ vec3 skyIrradiance(vec3 p, vec3 n) {
   vec3 tint = mix(vec3(1.0), uSkyTint, 0.75 * uAtmoOn);
   float facing = 0.62 + 0.38 * dot(n, up);
   vec3 sky = tint * (SUN_E * uSunIntensity * uAmbient * 0.35) * day * facing;
-  return sky + vec3(0.004, 0.005, 0.008) * SUN_E;
+  return sky + (vec3(0.004, 0.005, 0.008) + uInspectionLight * 0.4) * SUN_E;
 }
 
 float phaseRayleigh(float mu) { return 3.0 / (16.0 * PI) * (1.0 + mu * mu); }

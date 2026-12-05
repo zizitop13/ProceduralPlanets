@@ -28,6 +28,11 @@ export const RINGLET_LEVELS = 21;
 export const RINGLET_WAVELENGTH = 1_000_000;
 export const RINGLET_AMPLITUDE = 0.08;
 export const RINGLET_AMPLITUDE_DECAY = 0.85;
+export const RING_TRACK_SPACING = 1800;
+export const RING_TRACK_CLEAR_HALF_WIDTH = 110;
+export const RING_TRACK_EDGE = 95;
+export const RING_TRACK_MEAN =
+  1 - (2 * RING_TRACK_CLEAR_HALF_WIDTH + RING_TRACK_EDGE) / RING_TRACK_SPACING;
 const RINGLET_LIMIT =
   (RINGLET_AMPLITUDE * (1 - RINGLET_AMPLITUDE_DECAY ** RINGLET_LEVELS)) /
   (1 - RINGLET_AMPLITUDE_DECAY);
@@ -168,6 +173,17 @@ export function radialRinglets(r, innerRadius, seed, weight = () => 1) {
 
 export function radialGap(r, centre, width, opacityReduction) {
   return 1 - opacityReduction * Math.exp(-Math.LN2 * ((2 * (r - centre)) / width) ** 4);
+}
+
+// Keep metre-scale separations in the same radial frame as the wide gaps.
+// Normalizing the tracks preserves the average opacity once they blur together.
+export function radialTrackDensity(offset, seed) {
+  const cell = Math.floor(offset / RING_TRACK_SPACING);
+  const centre = RING_TRACK_SPACING * mix(0.28, 0.72, hash01(seed ^ 0x7f4a7c15, cell));
+  const distance = Math.abs(offset - cell * RING_TRACK_SPACING - centre);
+  return smoothstep(
+    RING_TRACK_CLEAR_HALF_WIDTH, RING_TRACK_CLEAR_HALF_WIDTH + RING_TRACK_EDGE, distance,
+  ) / RING_TRACK_MEAN;
 }
 export const orbitalAngularVelocity = (r, { mu }) => Math.sqrt(mu / r ** 3);
 export const orbitalSpeed = (r, p) => r * orbitalAngularVelocity(r, p);
@@ -511,7 +527,8 @@ export function waveStrawCoverage(wave) {
 export function ringOpticalDepth(r, theta, t, p) {
   const base = baseOpticalDepth(r, p);
   if (base === 0) return 0;
-  let depth = base * radialRinglets(r, p.innerRadius, p.seed);
+  let depth = base * radialTrackDensity(r - p.innerRadius, p.seed)
+    * radialRinglets(r, p.innerRadius, p.seed);
   for (const gap of p.gaps) depth *= radialGap(r, gap.centre, gap.width, gap.opacityReduction);
   if (depth === 0) return 0;
   let coverage = 0;
@@ -589,12 +606,12 @@ export function createRingPhysicalParameters(options) {
       {
         centre: innerRadius + (cassini + 0.012) * p.span,
         width: 0.024 * p.span,
-        opacityReduction: 0.94,
+        opacityReduction: 0.995,
       },
       {
         centre: innerRadius + (0.915 + (cEdge - 0.24) * 0.2) * p.span,
         width: 0.006 * p.span,
-        opacityReduction: 0.9,
+        opacityReduction: 0.995,
       },
     ]
   ).map((gap) => ({ ...gap }));
@@ -804,7 +821,7 @@ export function chunkOpticalDepthBound(r1, r2, p) {
   const wakeBound = p.wakeTile
     ? (1 + 3 * strength) / (1 - strength + 4 * strength * p.wakeTile.mean)
     : 1;
-  return bound * (1 + RINGLET_LIMIT) * waveBound * wakeBound * (p.strawTile ? strawBound : 1);
+  return bound * (1 + RINGLET_LIMIT) * waveBound * wakeBound * (p.strawTile ? strawBound : 1) / RING_TRACK_MEAN;
 }
 
 export function generateParticleCandidates(chunk, bin, p) {

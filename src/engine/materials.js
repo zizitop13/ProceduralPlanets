@@ -44,6 +44,7 @@ export function createSharedUniforms(p) {
     uSunDir:        { value: new THREE.Vector3(0.5, 0.5, 0.5).normalize() },
     uSunIntensity:  { value: p.sunIntensity },
     uAmbient:       { value: p.ambient },
+    uInspectionLight: { value: 0 },
     uExposure:      { value: p.exposure },
     uToonEnabled:   { value: p.toonEnabled ? 1 : 0 },
     uToonBands:     { value: p.toonBands },

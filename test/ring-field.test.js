@@ -21,7 +21,9 @@ import {
   projectedSize,
   radialGap,
   radialRinglets,
+  radialTrackDensity,
   resonanceRadius,
+  RING_TRACK_SPACING,
   ringCoordinates,
   ringOpticalDepth,
   ringParticlePosition,
@@ -136,6 +138,14 @@ describe('ring geometry and orbital mechanics', () => {
 });
 
 describe('physical optical depth', () => {
+  it('creates clear radial lanes and retains average density across each track', () => {
+    const density = (offset) => radialTrackDensity(offset, rings.seed);
+    expect(integrate(0, 4 * RING_TRACK_SPACING, 2048, density) / (4 * RING_TRACK_SPACING)).toBeCloseTo(1, 5);
+    const samples = Array.from({ length: 181 }, (_, i) => density(i * 10));
+    expect(samples.filter((value) => value === 0).length).toBeGreaterThanOrEqual(21);
+    expect(samples[0]).toBeGreaterThan(1);
+  });
+
   it('uses a stable unsigned hash and 21 bounded radial harmonics', () => {
     expect(hash32(0)).toBe(0);
     expect(hash32(1)).toBe(0x688990c0);

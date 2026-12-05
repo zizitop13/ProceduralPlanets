@@ -363,6 +363,8 @@ export interface PlanetRenderOptions {
   target?: WebGLRenderTarget | null;
   /** Seconds to advance the planets' clocks (default: internal clock if autoUpdate). */
   delta?: number;
+  /** World position around which physical ring haze clears as the camera approaches. */
+  ringFocus?: Vector3;
 }
 
 /** Draws Planet objects with your WebGLRenderer (WebGL2). One per renderer. */

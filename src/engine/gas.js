@@ -561,6 +561,7 @@ ${RING_GLSL}
 
 #ifdef PP_PHYSICAL_RINGS
 ${RING_RAY_GLSL}
+uniform vec4 uPRFocus; // focus in view-space metres, retained ring coverage
 varying vec3 vPhysicalRay;
 void main() {
   vec3 rayView = normalize(vPhysicalRay);
@@ -570,7 +571,15 @@ void main() {
   vec2 dr = vec2(dFdx(hit.point.dr), dFdy(hit.point.dr)), da = ringAngularDerivative(hit.point);
   vec2 displacement = ray.xz * hit.distance;
   float footprint = max(length(dFdx(displacement)), length(dFdy(displacement)));
-  if (hit.column <= 0.0) discard;
+  // Fade the local sheet even where unresolved grains would otherwise
+  // remain opaque at grazing angles. The resolved rocks use their own pass.
+  float coverage = smoothstep(100.0, 3000.0, hit.distance);
+  if (uPRFocus.w < 1.0) {
+    // Follow the ship's neighbourhood, including the ring past the ship.
+    float fromFocus = length(rayView * hit.distance - uPRFocus.xyz);
+    coverage *= mix(uPRFocus.w, 1.0, smoothstep(1500.0, 3000.0, fromFocus));
+  }
+  if (hit.column <= 0.0 || coverage <= 0.0) discard;
   vec3 sun = transpose(uPRRingToWorld) * uSunDir;
   float incidence = dot(sun, hit.normal);
   vec3 optical = vec3(hit.column, 1.0 / max(abs(incidence), ${RING_GRAZING_LIGHT_COSINE}), -incidence * dot(ray, hit.normal));
@@ -592,7 +601,7 @@ void main() {
   vec3 color = albedo * SUN_E * uSunIntensity * uPRMaterial.a * (lit * phase * moments.y * 0.22 + alpha * uAmbient * 0.012);
   vec4 clip = uPRProj * vec4(rayView * (hit.distance / uPRScale.x), 1.0);
   gl_FragDepth = clamp(0.5 + 0.5 * (clip.z / clip.w), 0.0, 1.0);
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = vec4(color, alpha) * coverage;
 }
 #else
 uniform vec2 uRingFade;
