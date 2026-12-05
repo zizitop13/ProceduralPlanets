@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RING_NEAR_METERS } from './ringField.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Planet } from './Planet.js';
 import { PlanetRenderer } from './PlanetRenderer.js';
@@ -26,7 +27,7 @@ export class PlanetViewer {
    *   controls    enable OrbitControls (default true)
    *   autoStart   start the render loop (default true)
    *   pixelRatio  max device pixel ratio (default 2)
-   *   onStats     ({ fps, triangles, drawCalls, chunks, pending }) => void, ~2 Hz
+   *   onStats     ({ fps, triangles, drawCalls, chunks, pending, ringDistanceKm }) => void, ~2 Hz
    *
    * Shaders compile in the background: until they are ready the canvas
    * keeps its previous frame. await viewer.prepare() to know when the first
@@ -114,7 +115,7 @@ export class PlanetViewer {
    */
   async prepare(options = {}) {
     this._applyControlLimits();
-    if (!this.walker?.active) this.controls?.update();
+    if (this.controls?.enabled) this.controls.update();
     await this.planetRenderer.prepare(this.planet, this.camera, options);
     for (let i = 0; i < 240 && !this._disposed; i++) {
       this._renderFrame(0);
@@ -197,12 +198,33 @@ export class PlanetViewer {
 
   _renderFrame(delta, { native = false } = {}) {
     this.renderer.info.reset();
+    const near = this.camera.near;
+    const ringDistance = this.planet.ringDetail
+      ? this.planet.ringDistanceTo(this.camera.position)
+      : Infinity;
+    if (Number.isFinite(ringDistance)) {
+      const minimum = RING_NEAR_METERS * this.planet.params.radius / this.planet.ringDetail.radiusMeters;
+      this.camera.near = Math.min(near, Math.max(minimum, ringDistance * 0.1));
+      if (this.camera.near !== near) this.camera.updateProjectionMatrix();
+    }
+    try {
+      this._drawFrame(delta, native, ringDistance);
+    } finally {
+      if (this.camera.near !== near) {
+        this.camera.near = near;
+        this.camera.updateProjectionMatrix();
+      }
+    }
+  }
+
+  _drawFrame(delta, native, ringDistance) {
     const requested = this.planet.params.renderResolution;
     const scale = native || !Number.isFinite(requested) ? 1 : THREE.MathUtils.clamp(requested, 0.25, 1);
     if (scale < 1) {
       this._upscaler ??= new RenderUpscaler();
       this.renderer.getDrawingBufferSize(this._drawingSize);
-      this._upscaler.setSize(this._drawingSize.x, this._drawingSize.y, scale);
+      this._upscaler.setSize(this._drawingSize.x, this._drawingSize.y, scale,
+        ringDistance < 110 * this.planet.params.radius / (this.planet.ringDetail?.radiusMeters ?? 1));
       this.planetRenderer.render(this.planet, this.camera, { target: this._upscaler.target, delta });
       // Keep the previous canvas frame while the offscreen variant compiles.
       if (this.planetRenderer.pending === 0) this._upscaler.render(this.renderer, this.planet.params.upscaler);
@@ -223,7 +245,7 @@ export class PlanetViewer {
   /** One manual frame (no clock advance) — e.g. when rAF is frozen. */
   renderOnce() {
     this._resize();
-    if (!this.walker?.active) this.controls?.update();
+    if (this.controls?.enabled) this.controls.update();
     this._renderFrame(0);
   }
 
@@ -269,7 +291,7 @@ export class PlanetViewer {
     if (this._disposed) return;
     const dt = Math.min(this._clock.getDelta(), 0.05);
     this._applyControlLimits();
-    if (!this.walker?.active) this.controls?.update();
+    if (this.controls?.enabled) this.controls.update();
     this._resize();
     this._renderFrame(dt);
 
@@ -280,12 +302,18 @@ export class PlanetViewer {
       this._fps = Math.round((this._frames * 1000) / (now - this._fpsTime));
       this._frames = 0;
       this._fpsTime = now;
+      const { planet } = this;
+      const ringDistance = planet.ringDetail ? planet.ringDistanceTo(this.camera.position) : Infinity;
+      const ringDistanceKm = Number.isFinite(ringDistance)
+        ? ringDistance * planet.ringDetail.radiusMeters / (1000 * planet.params.radius * planet.matrixWorld.getMaxScaleOnAxis())
+        : undefined;
       this.cb.onStats?.({
         fps: this._fps,
         triangles: this.renderer.info.render.triangles,
         drawCalls: this.renderer.info.render.calls,
         chunks: this.planet.world.chunkCount,
         pending: this.planetRenderer.pending,
+        ringDistanceKm,
       });
     }
   }

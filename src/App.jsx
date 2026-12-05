@@ -1,5 +1,5 @@
 import { translateExternalMessage } from './i18n/externalMessages.js';
-import { translate } from './i18n/locale.js';
+import { getIntlLocale, translate } from './i18n/locale.js';
 import { useLocale } from './i18n/useLocale.js';
 import PaintToolbar from './components/paint/PaintToolbar.jsx';
 import SurfaceWalkControls from './components/SurfaceWalkControls.jsx';
@@ -27,6 +27,8 @@ import {
   X,
 } from 'lucide-react';
 import { Engine } from './engine/Engine.js';
+import { SATURN_MEAN_RADIUS_KM } from './exploration/solarSystem.js';
+import { formatDistance } from './exploration/world.js';
 import { DEFAULT_PARAMS, migrateParams } from './engine/presets.js';
 import { createTemplateParams, getProjectTemplate } from './project/ProjectTemplates.js';
 import { planetCodeSnippet } from './project/codeSnippet.js';
@@ -102,6 +104,7 @@ const ICONS = {
 
 export default function App({
   project,
+  physicalDiameterMeters,
   landingMode = false,
   suspended = false,
   onExplore,
@@ -133,6 +136,7 @@ export default function App({
   const [paintState, setPaintState] = useState({ ...DEFAULT_PAINT_STATE });
   const [paintTool, setPaintTool] = useState('sculpt');
   const [uiHidden, setUiHidden] = useState(false);
+  const [spaceFlight, setSpaceFlight] = useState(false);
   const [graphStatus, setGraphStatus] = useState({ state: 'ready', diagnostics: [] });
   const [invalidImportedTerrain, setInvalidImportedTerrain] = useState(false);
   const [nodeLayout, setNodeLayout] = useState({ graphEdge: 'bottom', graphRatio: .38, paletteDetached: true, paletteCollapsed: false, paletteSide: 'left', paletteWidth: 208, inspectorSide: 'right', inspectorWidth: 372 });
@@ -187,7 +191,7 @@ export default function App({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
-    const engine = new Engine({ canvas, callbacks: { onStats: setStats } });
+    const engine = new Engine({ canvas, callbacks: { onStats: setStats, onSpaceFlightChange: setSpaceFlight } });
     engineRef.current = engine;
     if (import.meta.env.DEV) window.planetStudio = engine;
     performance.mark('pp:engine-created');
@@ -220,11 +224,22 @@ export default function App({
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || !booted) return;
-    if (suspended) engine.walker.exit();
-    engine.controls.enabled = !suspended && !engine.walker.active;
+    if (suspended) {
+      engine.walker.exit();
+      engine.spaceFlight.exit();
+    }
+    engine.controls.enabled = !suspended && !engine.walker.active && !engine.spaceFlight.active;
     if (suspended) engine.stop();
     else engine.start();
   }, [suspended, booted]);
+
+  useEffect(() => {
+    if (booted) {
+      // Studio projects use local model units. Reuse Explore's Saturn scale
+      // for previews that do not have a diameter supplied by a game catalog.
+      engineRef.current?.planet.setRingDetail(physicalDiameterMeters ?? SATURN_MEAN_RADIUS_KM * 2000);
+    }
+  }, [booted, physicalDiameterMeters]);
 
   useEffect(() => {
     const engine = engineRef.current;
@@ -241,6 +256,7 @@ export default function App({
     skipHistoryRef.current = true;
     engine.paintMode.disable();
     engine.walker.exit();
+    engine.spaceFlight.exit();
     resetHistory();
     engine.planet.cancelTerrainCompilation();
     const nextDesign = JSON.parse(JSON.stringify({ terrain: project.terrain ?? { mode: 'procedural', graph: null }, editor: project.editor ?? {}, paint: project.paint ?? null }));
@@ -414,6 +430,17 @@ export default function App({
     if (params.mode !== 'planet' || uiHidden || landingMode) engineRef.current?.paintMode.disable();
     if (landingMode) engineRef.current?.walker.exit();
   }, [params.mode, uiHidden, landingMode]);
+
+  const ringCameraAvailable = booted && !landingMode && !uiHidden && !suspended
+    && params.mode === 'gas' && params.gasRingsEnabled;
+  useEffect(() => {
+    if (!ringCameraAvailable) engineRef.current?.spaceFlight.exit();
+  }, [ringCameraAvailable]);
+  const toggleFreeCamera = useCallback(() => {
+    const controls = engineRef.current?.spaceFlight;
+    if (controls?.active) controls.exit();
+    else controls?.enter();
+  }, []);
 
   const selectPaintTool = (id) => {
     setPaintTool(id);
@@ -780,6 +807,8 @@ export default function App({
         canUndo={historyState.canUndo}
         canRedo={historyState.canRedo}
         onResetView={onResetView}
+        freeCameraActive={spaceFlight}
+        onToggleFreeCamera={ringCameraAvailable ? toggleFreeCamera : undefined}
         autoRotate={autoRotate}
         onAutoRotate={onAutoRotate}
         onToggleUi={() => setUiHidden(true)}
@@ -823,6 +852,18 @@ export default function App({
         <div className="viewport-wrap viewport-area" style={viewportStyle}>
           <canvas id="viewport" ref={canvasRef} />
           {!uiHidden && !landingMode && booted && <SurfaceWalkControls available={params.mode === 'planet'} getWalker={() => engineRef.current?.walker} onToggle={() => engineRef.current?.toggleWalk()} />}
+          {ringCameraAvailable && <div className="surface-walk-ui">
+            <button type="button" className="surface-walk-button" aria-pressed={spaceFlight}
+              onClick={toggleFreeCamera}>{translate(spaceFlight ? 'Exit free camera' : 'Free camera')}</button>
+            {spaceFlight && <span className="walk-help">
+              {stats.ringDistanceKm !== undefined && <>
+                {translate('Distance to rings: {0}', { 0: formatDistance(stats.ringDistanceKm, getIntlLocale()) })}
+                {physicalDiameterMeters == null && <> · {translate('Saturn scale preview')}</>}
+                <br />
+              </>}
+              {translate('WASD to move · Space/Shift up/down · Q/E to roll · Drag to look · Scroll for speed')}
+            </span>}
+          </div>}
           {invalidImportedTerrain && <div className="terrain-render-error" role="alert">{translate("This project's terrain graph cannot be rendered.")}<br />{translateExternalMessage(graphStatus.diagnostics[0]?.message)}<br />{translate("The document is preserved for recovery.")}</div>}
         </div>
 

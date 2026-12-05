@@ -236,6 +236,12 @@ export class Planet extends Object3D {
   lightSource: LightSource;
   /** Shader clock in seconds (waves, star surface, gas flow). */
   time: number;
+  /** Enable close gas-ring detail with a physical diameter and optional GM (m³/s²). */
+  setRingDetail(diameterMeters?: number, mu?: number): this;
+  /** Use host simulation seconds and remove the given visual axial spin from debris orbits. */
+  setRingOrbitTime(seconds: number, bodySpin?: number): this;
+  /** Distance in world units to an active ring band, or Infinity. */
+  ringDistanceTo(position: Vector3): number;
   /** Integrated cloud clock. */
   cloudTime: number;
   /** Regional, timed weather: storms, hurricanes, rain, clear skies, lightning. */
@@ -385,7 +391,15 @@ export class PlanetRenderer {
   dispose(): void;
 }
 
-export interface PlanetStats { fps: number; triangles: number; drawCalls: number; chunks: number; pending: number }
+export interface PlanetStats {
+  fps: number;
+  triangles: number;
+  drawCalls: number;
+  chunks: number;
+  pending: number;
+  /** Distance to the ring band when a physical diameter is configured. */
+  ringDistanceKm?: number;
+}
 
 export interface PlanetViewerOptions {
   /** Canvas to render into... */

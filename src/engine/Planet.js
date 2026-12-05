@@ -17,6 +17,7 @@ import { createGasSurfaceMaterial, createRingMaterial, createRingGeometry, GasJe
 import { PlanetWorld } from './PlanetWorld.js';
 import { PlanetHeightSampler } from './PlanetHeightSampler.js';
 import { PlanetWeather, normalizeWeatherSystems } from './weather.js';
+import { ringDistance } from './ringField.js';
 
 // ============================================================================
 // Planet — one procedural body (terrestrial planet, gas giant or star) as a
@@ -247,6 +248,9 @@ export class Planet extends THREE.Object3D {
     this.lightSource = options.lightSource ?? null;
 
     this.cloudTime = 0;     // integrated cloud clock (cloudSpeed-scaled)
+    this.ringDetail = null;
+    this.ringOrbitTime = 0;
+    this.ringBodySpin = 0;
     /** Regional, timed weather: systems, rain, lightning (see weather.js). */
     this.weather = new PlanetWeather(this);
     this.weather._setDeclared(this.params.weatherSystems);
@@ -445,10 +449,47 @@ export class Planet extends THREE.Object3D {
   }
 
   // -------------------------------------------------------------------- gas
+  /** Enable near-ring rendering at a physical scale supplied by the host. */
+  setRingDetail(diameterMeters, mu = 0) {
+    this.ringDetail = Number.isFinite(diameterMeters) && diameterMeters > 0
+      ? { radiusMeters: diameterMeters / 2, mu: Number.isFinite(mu) ? Math.max(0, mu) : 0 }
+      : null;
+    return this;
+  }
+
+  /** Simulation time and visual body spin, independent of the gas shader clock. */
+  setRingOrbitTime(seconds, bodySpin = 0) {
+    this.ringOrbitTime = seconds;
+    this.ringBodySpin = bodySpin;
+    return this;
+  }
+
+  _ringDistanceLocal(eye) {
+    const { mode, radius, gasRingsEnabled, gasRingInner, gasRingOuter } = this.params;
+    if (mode !== 'gas' || !gasRingsEnabled) return Infinity;
+    const { _ringEye, _ringInverseTilt } = this;
+    _ringInverseTilt.copy(this.gasGroup.quaternion).invert();
+    return ringDistance(_ringEye.copy(eye).applyQuaternion(_ringInverseTilt),
+      radius * gasRingInner, radius * gasRingOuter);
+  }
+
+  /** World-space distance to the finite ring band, for host camera controls. */
+  ringDistanceTo(position) {
+    if (!this.params.gasRingsEnabled || this.params.mode !== 'gas') return Infinity;
+    this.updateWorldMatrix(true, false);
+    this._ringInverse.copy(this.matrixWorld).invert();
+    this._ringLocalEye.copy(position).applyMatrix4(this._ringInverse);
+    return this._ringDistanceLocal(this._ringLocalEye) * this.matrixWorld.getMaxScaleOnAxis();
+  }
+
   // Planet sphere + ring disc share a group tilted by the axial tilt; the
   // shaders read the planet-local direction for the bands and uGasAxis for
   // the ring plane.
   _buildGas() {
+    this._ringEye = new THREE.Vector3();
+    this._ringLocalEye = new THREE.Vector3();
+    this._ringInverseTilt = new THREE.Quaternion();
+    this._ringInverse = new THREE.Matrix4();
     this.gasGroup = new THREE.Group();
     this.gasJets = new GasJetTable(this.uniforms);
     this.gasMat = createGasSurfaceMaterial(this.uniforms);
@@ -847,6 +888,7 @@ export class Planet extends THREE.Object3D {
   /** Advance the planet's clocks (seconds). PlanetRenderer calls this. */
   update(delta) {
     this.uniforms.uTime.value += delta;
+    this.ringOrbitTime += delta;
     this.cloudTime += delta * this.params.cloudSpeed;
     this.weather._advance(delta);
     if (this._tweens.size) this._advanceTransitions();

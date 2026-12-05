@@ -36,7 +36,7 @@ const GAS_JET_DEFINES = {
   GAS_STORM_COUNT, GAS_ROW0: GAS_STORM_COUNT + GAS_ROW_SPAN / 2, GAS_JETS_W,
 };
 
-const GAS_UNIFORMS_GLSL = /* glsl */ `
+export const GAS_UNIFORMS_GLSL = /* glsl */ `
 uniform vec3  uGasZone;        // bright zones (sRGB albedo)
 uniform vec3  uGasBelt;        // dark belts
 uniform vec3  uGasAccent;      // chromophore tint (reddish belts)
@@ -64,7 +64,7 @@ uniform vec3  uGasAxis;        // world-space spin axis (tilt)
 // Ring optical depth at radius rr (planet radii). fw = radial footprint in
 // ring-space units so ringlets narrower than a pixel average out instead of
 // shimmering. Shared by the ring disc and the ring shadow on the planet.
-const RING_GLSL = /* glsl */ `
+export const RING_GLSL = /* glsl */ `
 float ringGap(float u, float c, float w) {
   return 1.0 - smoothstep(0.0, w, abs(u - c)) ;
 }
@@ -108,6 +108,12 @@ float ringShadow(vec3 p) {
   vec3 h = p + uSunDir * t;
   float tau = ringDepth(length(h) / uRadius, 0.004);
   return exp(-tau / abs(d));
+}
+
+vec3 ringAlbedo(float rr) {
+  float u = (rr - uGasRingInner) / max(uGasRingOuter - uGasRingInner, 1e-3);
+  return srgbToLinear(uGasRingColor) * mix(0.55, 1.0, smoothstep(0.1, 0.35, u))
+         * (1.0 + gnoise(vec3(u * 9.0, uSeedOffset.z * 0.03, 2.0)) * 0.25);
 }
 `;
 
@@ -490,8 +496,12 @@ const RING_VERTEX = /* glsl */ `
 uniform float uRadius;
 uniform float uGasRingInner;
 uniform float uGasRingOuter;
+uniform vec2 uRingFade;
+uniform bool uRingDepthClamp;
 varying vec3 vWorldPos;
+varying vec3 vViewOffset;
 varying float vRR;
+varying float vClipZ;
 void main() {
   float u = length(position.xy) - 1.0;
   float rr = mix(uGasRingInner, uGasRingOuter, u);
@@ -499,7 +509,12 @@ void main() {
   vRR = rr;
   vec4 wp = modelMatrix * vec4(xy.x, 0.0, xy.y, 1.0);
   vWorldPos = wp.xyz;
-  gl_Position = projectionMatrix * viewMatrix * wp;
+  vec4 viewPos = modelViewMatrix * vec4(xy.x, 0.0, xy.y, 1.0);
+  vViewOffset = viewPos.xyz;
+  gl_Position = projectionMatrix * viewPos;
+  vClipZ = gl_Position.z;
+  // The planet keeps its fitted near plane. The ring may extend in front of it.
+  if (uRingDepthClamp) gl_Position.z = 0.0;
 }
 `;
 
@@ -513,8 +528,12 @@ ${ATMOSPHERE_GLSL}
 ${GAS_UNIFORMS_GLSL}
 ${RING_GLSL}
 
+uniform vec2 uRingFade;
+uniform bool uRingDepthClamp;
 varying vec3 vWorldPos;
+varying vec3 vViewOffset;
 varying float vRR;
+varying float vClipZ;
 
 void main() {
   vec3 P = vWorldPos;
@@ -528,6 +547,13 @@ void main() {
   float mu = max(abs(dot(V, A)), 0.03);
   float mu0 = max(abs(dot(uSunDir, A)), 0.03);
   float alpha = 1.0 - exp(-tau / mu);
+  float coverage = 1.0;
+  gl_FragDepth = gl_FragCoord.z;
+  if (uRingDepthClamp) gl_FragDepth = clamp(vClipZ * gl_FragCoord.w * 0.5 + 0.5, 0.0, 1.0);
+  if (uRingFade.y > 0.0) {
+    coverage = smoothstep(uRingFade.x, uRingFade.y, length(vViewOffset));
+    if (coverage <= 0.0) discard;
+  }
 
   // planet shadow (soft edge ~ the sun's disc)
   float along = dot(P, uSunDir);
@@ -551,20 +577,18 @@ void main() {
   float cosS = dot(-uSunDir, V);
   float phase = 4.0 * PI * (0.75 * phaseHG(cosS, -0.4) + 0.25 * phaseHG(cosS, 0.65));
   // radial colour: darker grey C ring, warmer dense B ring
-  float u = (vRR - uGasRingInner) / span;
-  vec3 alb = srgbToLinear(uGasRingColor) * mix(0.55, 1.0, smoothstep(0.1, 0.35, u))
-           * (1.0 + gnoise(vec3(u * 9.0, uSeedOffset.z * 0.03, 2.0)) * 0.25);
+  vec3 alb = ringAlbedo(vRR);
   vec3 E = vec3(SUN_E * uSunIntensity) * lit;
   vec3 col = alb * E * phase * slab * 0.18;
   // faint skylight / planetshine so the unlit face is never pitch black
   col += alb * alpha * SUN_E * uSunIntensity * uAmbient * 0.01;
-  gl_FragColor = vec4(col, alpha);
+  gl_FragColor = vec4(col, alpha) * coverage;
 }
 `;
 
 export function createRingMaterial(shared) {
   return new THREE.ShaderMaterial({
-    uniforms: { ...shared },
+    uniforms: { ...shared, uRingFade: { value: new THREE.Vector2() }, uRingDepthClamp: { value: false } },
     defines: { OCTAVES: GAS_OCTAVES },
     vertexShader: RING_VERTEX,
     fragmentShader: RING_FRAGMENT,

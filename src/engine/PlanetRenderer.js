@@ -3,6 +3,8 @@ import { PlanetPipeline, setEmbedBlending, EMBED_GLSL, TONEMAP_GLSL } from './Pl
 import { ProgramWarmer } from './ProgramWarmer.js';
 import { ImpostorAtlas, impostorFragment } from './Impostors.js';
 import { fitPlanetCamera } from './planetCamera.js';
+import { RingDetail } from './RingDetail.js';
+import { RING_FADE_START_METERS, RING_ROCK_RANGE_METERS } from './ringField.js';
 
 // ============================================================================
 // PlanetRenderer — draws Planet objects with an existing THREE.WebGLRenderer.
@@ -118,6 +120,7 @@ export class PlanetRenderer {
     this._list = [];
     this._entries = [];
     this._impostors = null;     // ImpostorAtlas, created with the first impostor
+    this._ringDetail = null;
     this._frame = 0;
     this._capture = new THREE.PerspectiveCamera();
     this._capture.matrixAutoUpdate = false;
@@ -286,6 +289,11 @@ export class PlanetRenderer {
         if (clouds) add(passes.cloudMat, true);
       }
     }
+    if (planet.ringDetail && planet.params.gasRingsEnabled && (all || frame.mode === 'gas')) {
+      this._ringDetail ??= new RingDetail();
+      this._ringDetail.bind(planet);
+      for (const material of this._ringDetail.materials) add(material, !!target);
+    }
     const bloom = all || frame.bloom > 0.001;
     for (const mode of all ? ['planet', 'star'] : [frame.mode]) {
       const composite = passes.compositeFor(mode);
@@ -345,9 +353,21 @@ export class PlanetRenderer {
     e.uLogDepthFC.value = r.capabilities.logarithmicDepthBuffer ? 2 / (Math.log(camera.far + 1) / Math.LN2) : 0;
     e.uBoundRadius.value = planet.boundingRadius;
     const p = planet.params;
+    let ringDistance = Infinity;
     if (p.mode === 'gas' && p.gasRingsEnabled) {
       e.uRingAxis.value.copy(planet.uniforms.uGasAxis.value);
       e.uRingRange.value.set(p.radius * p.gasRingInner, p.radius * p.gasRingOuter);
+      const { uRingFade, uRingDepthClamp } = planet.ringMat.uniforms;
+      const localDistance = planet._ringDistanceLocal(camLocal);
+      uRingDepthClamp.value = localDistance <= px.near * 2;
+      uRingFade.value.set(0, 0);
+      if (planet.ringDetail) {
+        const metersToLocal = p.radius / planet.ringDetail.radiusMeters;
+        ringDistance = localDistance / metersToLocal;
+        if (ringDistance < RING_FADE_START_METERS) {
+          uRingFade.value.set(RING_ROCK_RANGE_METERS * metersToLocal, RING_FADE_START_METERS * metersToLocal);
+        }
+      }
     } else {
       e.uRingRange.value.set(0, 0);
     }
@@ -370,6 +390,7 @@ export class PlanetRenderer {
         && planet.weather._fxActive(planet.uniforms);
     }
 
+    const output = embed ? this._outputMode(target) : 0;
     pipe.render(passes, planet._scene, px, {
       ...frame,
       weatherFx,
@@ -377,10 +398,16 @@ export class PlanetRenderer {
       embed,
       depthTest: opt.depthTest,
       depthWrite: embed && opt.depthWrite,
-      output: embed ? this._outputMode(target) : 0,
+      output,
       rect,
       setHostScissor: (rc) => this._setHostScissor(target, rc),
     }, target);
+    if (ringDistance < RING_FADE_START_METERS + 10) {
+      this._ringDetail.render(r, target, planet, camera, camLocal, {
+        distance: ringDistance, height: pipe.height, output,
+        depthTest: !embed || opt.depthTest, depthWrite: !embed || opt.depthWrite,
+      });
+    }
   }
 
   // ---------------------------------------------------------------- impostors
@@ -519,6 +546,8 @@ export class PlanetRenderer {
     if (p.mode === 'gas' && p.gasRingsEnabled) {
       e.uRingAxis.value.copy(planet.uniforms.uGasAxis.value);
       e.uRingRange.value.set(p.radius * p.gasRingInner, p.radius * p.gasRingOuter);
+      planet.ringMat.uniforms.uRingFade.value.set(0, 0);
+      planet.ringMat.uniforms.uRingDepthClamp.value = false;
     } else {
       e.uRingRange.value.set(0, 0);
     }
@@ -775,5 +804,6 @@ export class PlanetRenderer {
     this.pipeline.dispose();
     this.warmer.dispose();
     this._impostors?.dispose();
+    this._ringDetail?.dispose();
   }
 }
