@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { NOISE_UNIFORMS_GLSL, NOISE_FUNCTIONS_GLSL } from './noiseGLSL.js';
 import { TOON_GLSL, ATMOSPHERE_GLSL } from './surfaceGLSL.js';
-import { RING_OPTICS_GLSL, RING_RAY_GLSL } from './ringOpticsGLSL.js';
+import { RING_FOREGROUND_GLSL, RING_OPTICS_GLSL, RING_RAY_GLSL } from './ringOpticsGLSL.js';
+import { RING_REFLECTANCE_GLSL } from './ringMaterial.js';
 
 // ============================================================================
 // Gas giant: a shader sphere (+ optional ring disc) that swaps in for the
@@ -72,6 +73,36 @@ uniform vec3  uGasAxis;        // world-space spin axis (tilt)
 export const RING_GLSL = /* glsl */ `
 #ifdef PP_PHYSICAL_RINGS
 ${RING_OPTICS_GLSL}
+${RING_RAY_GLSL}
+${RING_REFLECTANCE_GLSL}
+uniform vec2 uPRStellarDisc; // apparent half angle (rad), distance (m)
+
+float physicalRingShadow(vec3 p) {
+  if (!ringFeatureEnabled(PR_RING_SHADOW)) return 1.0;
+  mat3 toRing = transpose(uPRRingToWorld);
+  vec3 direction = toRing * uSunDir;
+  vec3 origin = toRing * p * uPRScale.x - vec3(uPRScale.y, 0.0, 0.0);
+  // The derivatives must be evaluated before the per-ray intersection
+  // branches. A radially filtered shadow stays stable at the terminator.
+  float dy = sign(direction.y + 1e-12) * max(0.01, abs(direction.y));
+  float t = clamp(-origin.y / dy, 0.0, uPRScale.y * 4.0);
+  vec2 offset = origin.xz + direction.xz * t;
+  RingPoint point = physicalCoordinates(offset);
+  vec2 dr = vec2(dFdx(point.dr), dFdy(point.dr)), da = ringAngularDerivative(point);
+  float footprint = max(length(dFdx(offset)), length(dFdy(offset)));
+  vec3 tangent = normalize(cross(abs(direction.y) > 0.9 ? vec3(0, 0, 1) : vec3(0, 1, 0), direction));
+  vec3 bitangent = cross(direction, tangent);
+  float spread = tan(uPRStellarDisc.x), transmission = 0.0;
+  if (spread <= 0.0) return ringSolarTransmission(origin, direction, uPRStellarDisc.y, dr, da, footprint, 0);
+  for (int i = 0; i < 16; i++) {
+    if (i >= uPRStellarSamples) break;
+    float angle = 2.39996323 * float(i);
+    vec3 ray = normalize(direction + (tangent * cos(angle) + bitangent * sin(angle))
+      * (spread * sqrt((float(i) + 0.5) / float(uPRStellarSamples))));
+    transmission += ringSolarTransmission(origin, ray, uPRStellarDisc.y, dr, da, footprint, i % 8);
+  }
+  return transmission / float(uPRStellarSamples);
+}
 #endif
 float ringGap(float u, float c, float w) {
   return 1.0 - smoothstep(0.0, w, abs(u - c)) ;
@@ -109,24 +140,14 @@ float ringDepth(float rr, float fw) {
 // fraction of sunlight reaching world point p through the ring plane
 float ringShadow(vec3 p) {
   if (uGasRingOn < 0.5) return 1.0;
+  #ifdef PP_PHYSICAL_RINGS
+    return physicalRingShadow(p);
+  #else
   float d = dot(uSunDir, uGasAxis);
   if (abs(d) < 1e-4) return 1.0;
   float t = -dot(p, uGasAxis) / d;
   if (t <= 0.0) return 1.0;
   vec3 h = p + uSunDir * t;
-  #ifdef PP_PHYSICAL_RINGS
-    mat3 toRing = transpose(uPRRingToWorld);
-    vec3 ray = toRing * uSunDir;
-    vec3 offset = (toRing * h) * uPRScale.x - vec3(uPRScale.y, 0.0, 0.0);
-    RingPoint point = physicalCoordinates(offset.xz);
-    vec3 height = ringHeight(point);
-    offset += ray * height.x / ray.y;
-    point = physicalCoordinates(offset.xz);
-    vec3 normal = ringNormal(point, ringHeight(point));
-    vec2 dr = vec2(dFdx(point.dr), dFdy(point.dr)), da = ringAngularDerivative(point);
-    float footprint = max(length(dFdx(offset.xz)), length(dFdy(offset.xz)));
-    return physicalRingMoments(point, dr, da, footprint, vec3(1.0 / max(1e-6, abs(dot(ray, normal))), 0.0, 1.0), 1.0).x;
-  #else
     float tau = ringDepth(length(h) / uRadius, 0.004);
     return exp(-tau / abs(d));
   #endif
@@ -397,6 +418,9 @@ varying vec3 vDir;
 varying vec3 vWorldPos;
 
 ${GAS_SURFACE_GLSL}
+#ifdef PP_PHYSICAL_RINGS
+${RING_FOREGROUND_GLSL}
+#endif
 
 void main() {
   vec3 dir = normalize(vDir);
@@ -422,8 +446,21 @@ void main() {
   float mu0 = max(dot(Nb, uSunDir), 0.0);
   float mu = max(dot(N, V), 1e-3);
   float diff = toonShade(pow(mu0, k) * pow(mu, k - 1.0));
-  vec3 sun = sunIrradiance(P) * ringShadow(P);
+  float shadow = ringShadow(P);
+  #ifdef PP_PHYSICAL_RINGS
+  if (uPRDebugView == 10) {
+    gl_FragColor = vec4(vec3(shadow), 1.0);
+    return;
+  }
+  #endif
+  vec3 sun = sunIrradiance(P) * shadow;
   vec3 col = albedo * (sun * diff + skyIrradiance(P, N)) / PI;
+  #ifdef PP_PHYSICAL_RINGS
+  // Apply extinction to the surface before the foreground ring is blended.
+  // Multiplying the mixed HDR pixel darkens the ice at the atmospheric limb.
+  if (uAtmoOn > 0.5 && ringBeforeAir(cameraPosition, -V))
+    col *= atmoTransmittance(length(P), dot(N, V));
+  #endif
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -451,6 +488,9 @@ ${TOON_GLSL}
 ${ATMOSPHERE_GLSL}
 ${GAS_UNIFORMS_GLSL}
 ${GAS_SURFACE_GLSL}
+#ifdef PP_PHYSICAL_RINGS
+${RING_FOREGROUND_GLSL}
+#endif
 
 void main() {
   int x = int(gl_FragCoord.x);
@@ -560,48 +600,130 @@ ${GAS_UNIFORMS_GLSL}
 ${RING_GLSL}
 
 #ifdef PP_PHYSICAL_RINGS
-${RING_RAY_GLSL}
 uniform vec4 uPRFocus; // focus in view-space metres, retained ring coverage
 varying vec3 vPhysicalRay;
+
+float firstPlanetHit(vec3 origin, vec3 ray, float radius) {
+  float b = dot(origin, ray), r = length(origin);
+  float c = (r - radius) * (r + radius);
+  float d = b * b - c;
+  if (b >= 0.0 || d < 0.0 || c <= 0.0) return 1e24;
+  return c / max(1e-9, -b + sqrt(d));
+}
+
+float physicalPlanetShadow(vec3 p, vec3 sun, float radius) {
+  if (!ringFeatureEnabled(PR_PLANET_SHADOW) || dot(p, sun) >= 0.0) return 1.0;
+  float separation = asin(clamp(length(cross(normalize(p), sun)), 0.0, 1.0));
+  float limb = asin(clamp(radius / length(p), 0.0, 1.0));
+  if (uPRStellarDisc.x <= 0.0) return step(limb, separation);
+  float x = clamp((separation - limb) / uPRStellarDisc.x, -1.0, 1.0);
+  return (acos(-x) + x * sqrt(max(0.0, 1.0 - x * x))) / PI;
+}
+
+float ringSpecular(vec3 normal, vec3 sun, vec3 view, float roughness) {
+  if (!ringFeatureEnabled(PR_SPECULAR)) return 0.0;
+  vec3 h = sun + view;
+  h /= max(length(h), 1e-6);
+  float exponent = clamp(2.0 / pow(max(roughness, 0.01), 4.0) - 2.0, 2.0, 2048.0);
+  float fresnel = 0.018 + 0.982 * pow(1.0 - clamp(dot(view, h), 0.0, 1.0), 5.0);
+  return fresnel * pow(max(dot(normal, h), 0.0), exponent) * max(dot(normal, sun), 0.0);
+}
+
+vec3 ringPlanetshine(vec3 p, vec3 sun, vec3 view, float radius, vec3 albedo) {
+  if (!ringFeatureEnabled(PR_PLANETSHINE)) return vec3(0.0);
+  vec3 outward = normalize(p);
+  float phaseAngle = acos(clamp(dot(outward, sun), -1.0, 1.0));
+  float lambert = (sin(phaseAngle) + (PI - phaseAngle) * cos(phaseAngle)) / PI;
+  float fraction = min(1.0, pow(radius / length(p), 2.0));
+  float scatter = 4.0 * PI * phaseHG(dot(outward, view), 0.35);
+  vec3 tint = mix(srgbToLinear(uGasBelt), srgbToLinear(uGasZone), 0.65);
+  return albedo * tint * (0.25 * lambert * fraction * scatter);
+}
+
 void main() {
   vec3 rayView = normalize(vPhysicalRay);
   mat3 toRing = transpose(mat3(viewMatrix) * uPRRingToWorld);
   vec3 ray = toRing * rayView;
-  RingRay hit = intersectPhysicalRing(ray, uPRNear / max(-rayView.z, 1e-6));
+  float planetRadius = uRadius * uPRScale.x;
+  vec3 anchor = vec3(uPRScale.y, uPREye.y, 0.0);
+  vec3 origin = vec3(0.0, uPREye.y, 0.0);
+  float minDistance = uPRNear / max(-rayView.z, 1e-6);
+  vec4 intervals = ringRayIntervals(origin, ray, minDistance, firstPlanetHit(anchor, ray, planetRadius));
+  RingRay hit = ringRaySegment(origin, ray, intervals.xy);
+  if (hit.column <= 1e-7 && intervals.z < intervals.w) {
+    intervals = vec4(intervals.zw, 1.0, 0.0);
+    hit = ringRaySegment(origin, ray, intervals.xy);
+  }
   vec2 dr = vec2(dFdx(hit.point.dr), dFdy(hit.point.dr)), da = ringAngularDerivative(hit.point);
   vec2 displacement = ray.xz * hit.distance;
   float footprint = max(length(dFdx(displacement)), length(dFdy(displacement)));
-  // Fade the local sheet even where unresolved grains would otherwise
-  // remain opaque at grazing angles. The resolved rocks use their own pass.
+  // Particle approach fades the diffuse sheet. The surviving population
+  // continues to extinguish the background through the finite column.
   float coverage = smoothstep(100.0, 3000.0, hit.distance);
   if (uPRFocus.w < 1.0) {
     // Follow the ship's neighbourhood, including the ring past the ship.
     float fromFocus = length(rayView * hit.distance - uPRFocus.xyz);
     coverage *= mix(uPRFocus.w, 1.0, smoothstep(1500.0, 3000.0, fromFocus));
   }
-  if (hit.column <= 0.0 || coverage <= 0.0) discard;
+  if (intervals.x >= intervals.y) discard;
   vec3 sun = transpose(uPRRingToWorld) * uSunDir;
   float incidence = dot(sun, hit.normal);
-  vec3 optical = vec3(hit.column, 1.0 / max(abs(incidence), ${RING_GRAZING_LIGHT_COSINE}), -incidence * dot(ray, hit.normal));
+  float slope = dot(ray, hit.normal);
+  float sameSide = smoothstep(-0.002, 0.002, -incidence * slope);
+  vec3 optical = vec3(hit.column, 1.0 / max(abs(incidence), ${RING_GRAZING_LIGHT_COSINE}), sameSide);
   float unresolved = ringUnresolvedFraction(hit.distance, -rayView.z * hit.distance);
-  vec2 moments = physicalRingMoments(hit.point, dr, da, footprint, optical, unresolved);
+  bool inside = uPREye.x >= 0.0 && uPRScale.z >= 0.0 &&
+    abs(uPREye.y - ringHeight(RingPoint(0.0, 0.0)).x) < 4.0 * uPREye.z;
+  vec2 moments;
+  if (abs(slope) < 0.01 || inside || hit.column <= 1e-7 || intervals.z < intervals.w
+      || crossesPeakArc(hit.point, ray, intervals.y - intervals.x)) {
+    float path = ringVolumeOpticalDepth(origin, ray, intervals.xy, dr, da, footprint, -rayView.z);
+    if (path < 16.0 && intervals.z < intervals.w) path +=
+      ringVolumeOpticalDepth(origin, ray, intervals.zw, dr, da, footprint, -rayView.z);
+    // Scale height and stellar air mass are separate. Use the actual view
+    // column to derive an effective normal depth for the scattering moment.
+    optical.x = max(optical.x, 1.0);
+    moments = ringMoments(min(16.0, path) / optical.x, optical);
+  } else {
+    moments = physicalRingMoments(hit.point, dr, da, footprint, optical, unresolved);
+  }
   float alpha = 1.0 - moments.x;
-  if (alpha <= 0.0) discard;
-  vec3 point = vec3(uPRScale.y, uPREye.y, 0.0) + ray * hit.distance;
-  float along = dot(point, sun);
-  float planetRadius = uRadius * uPRScale.x;
-  float lit = along > 0.0 ? 1.0 : smoothstep(0.985, 1.01, length(point - sun * along) / planetRadius);
+  if (alpha <= 0.0 && uPRDebugView == 0) discard;
+  vec3 point = anchor + ray * hit.distance;
+  vec3 height = ringHeight(hit.point);
+  float planetShadow = physicalPlanetShadow(point, sun, planetRadius);
+  float lit = planetShadow * verticalStructureShadow(hit.point, height.x, sun);
   float cosine = dot(sun, ray);
-  float rough = uPRTime.z;
-  float phase = 4.0 * PI * (0.75 * phaseHG(cosine, -mix(0.58, 0.30, rough)) + 0.25 * phaseHG(cosine, mix(0.78, 0.58, rough)));
-  float rr = (uPRScale.y + hit.point.dr) / planetRadius;
-  // The authored ring colour tints the linear ice without replacing the
-  // large-scale palette of an existing planet project.
-  vec3 albedo = ringAlbedo(rr) * uPRMaterial.rgb;
-  vec3 color = albedo * SUN_E * uSunIntensity * uPRMaterial.a * (lit * phase * moments.y * 0.22 + alpha * uAmbient * 0.012);
+  float phase = 4.0 * PI * (0.75 * phaseHG(cosine, 0.55) + 0.25 * phaseHG(cosine, -0.35));
+  vec3 albedo = radialRingReflectance(hit.point, dr);
+  vec3 scattered = albedo * (lit * phase * moments.y * 0.22) * uPRMaterial.a;
+  vec3 specular = vec3(lit * alpha * ringSpecular(incidence >= 0.0 ? hit.normal : -hit.normal, sun, -ray, uPRTime.z));
+  vec3 planetshine = ringPlanetshine(point, sun, -ray, planetRadius, albedo) * alpha;
+  vec3 color = (scattered + specular + planetshine) * SUN_E * uSunIntensity * coverage;
+  if (!ringFeatureEnabled(PR_TRANSMISSION)) alpha = 0.0;
   vec4 clip = uPRProj * vec4(rayView * (hit.distance / uPRScale.x), 1.0);
   gl_FragDepth = clamp(0.5 + 0.5 * (clip.z / clip.w), 0.0, 1.0);
-  gl_FragColor = vec4(color, alpha) * coverage;
+  if (uPRDebugView > 0 && uPRDebugView <= 11) {
+    float tau = physicalDepth(hit.point, dr, da, footprint, 0);
+    for (int i = 0; i < uPRGapCount; i++) tau *= ringGapAt(hit.point.dr, physicalGap(hit.point, i));
+    if (uPRDebugView == 1) color = vec3(tau / 4.6);
+    if (uPRDebugView == 2) color = vec3(tau * (1.0 - unresolved) / 4.6);
+    if (uPRDebugView == 3) color = vec3(tau * unresolved / 4.6);
+    if (uPRDebugView == 4) color = vec3(-log(max(moments.x, exp(-16.0))) / 16.0);
+    if (uPRDebugView == 5) color = vec3(moments.x);
+    if (uPRDebugView == 6) color = scattered;
+    if (uPRDebugView == 7) color = specular;
+    if (uPRDebugView == 8) color = planetshine;
+    if (uPRDebugView == 9) color = albedo;
+    if (uPRDebugView == 10) discard;
+    if (uPRDebugView == 11) color = vec3(planetShadow);
+    alpha = 1.0;
+  } else if (uPRDebugView >= 12 && uPRDebugView <= 14) {
+    vec3 wave = ringWaveDiagnostic(hit.point, dr, da);
+    color = vec3(wave[uPRDebugView - 12]);
+    alpha = 1.0;
+  }
+  gl_FragColor = vec4(color, alpha);
 }
 #else
 uniform vec2 uRingFade;
@@ -712,6 +834,9 @@ uniform bool uBakeLighting;
 varying vec2 vUv;
 
 ${GAS_SURFACE_GLSL}
+#ifdef PP_PHYSICAL_RINGS
+${RING_FOREGROUND_GLSL}
+#endif
 
 void main() {
   float phi = vUv.x * 6.28318530718;
@@ -759,8 +884,14 @@ void main() {
     float tau = ringDepth(rr, 1.0 / ${width.toFixed(1)});
     float alpha = 1.0 - exp(-tau / 0.5);
   #endif
-  vec3 alb = uGasRingColor * mix(0.55, 1.0, smoothstep(0.1, 0.35, u))
+  #ifdef PP_PHYSICAL_RINGS
+    vec3 linear = radialRingReflectance(point, dr);
+    vec3 alb = mix(12.92 * linear, 1.055 * pow(linear, vec3(1.0 / 2.4)) - 0.055,
+      step(vec3(0.0031308), linear));
+  #else
+    vec3 alb = uGasRingColor * mix(0.55, 1.0, smoothstep(0.1, 0.35, u))
            * (1.0 + gnoise(vec3(u * 9.0, uSeedOffset.z * 0.03, 2.0)) * 0.25);
+  #endif
   gl_FragColor = vec4(clamp(alb, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
 }
 `;

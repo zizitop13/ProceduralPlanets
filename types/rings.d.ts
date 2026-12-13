@@ -9,6 +9,8 @@ export interface RingRegion {
   outer: number;
   edge?: number;
   opticalDepth: number;
+  /** Relative weights for frosted, neutral, ivory, beige, grey, dusty and cold ice. */
+  materialProbabilities?: readonly number[];
 }
 export interface RingStrawRegion {
   inner: number;
@@ -44,6 +46,39 @@ export interface RingMoonlet {
   mass?: number;
   radius?: number;
   density?: number;
+  /** Radians relative to the ring plane. */
+  inclination?: number;
+  eccentricity?: number;
+  /** Longitude of periapsis in radians. */
+  periapsis?: number;
+  gapWidth?: number;
+  verticalAmplification?: number;
+  peaks?: false | { arcLength?: number; edge?: -1 | 1; maxHeight?: number };
+}
+export interface RingEdgeMode {
+  /** Centre of the configured gap whose edge oscillates. */
+  gapCentre: number;
+  edge: -1 | 1;
+  mode: number;
+  amplitude: number;
+  phase?: number;
+  moonOrbitRadius?: number;
+  resonanceRadius?: number;
+  /** Required for free one-lobed modes without a non-Keplerian potential, in radians/s. */
+  patternSpeed?: number;
+}
+export interface ResolvedRingEdgeMode {
+  gapIndex: number;
+  edge: -1 | 1;
+  mode: number;
+  amplitude: number;
+  phase: number;
+  patternSpeed: number;
+}
+export interface ResolvedRingGap extends RingGap {
+  maxEdgeShift: number;
+  moonletIndex: number;
+  modes: readonly ResolvedRingEdgeMode[];
 }
 export interface RingProfile {
   cEdge: number;
@@ -84,6 +119,10 @@ export interface RingPhysicalOptions {
   gravitationalConstant?: number;
   planetMass?: number;
   scaleHeight?: number;
+  /** Relative contrast of the local, cleared 1.8 km lanes. */
+  trackStrength?: number;
+  /** Number of reusable shape variants (16, 32, or 64 respectively). Defaults to medium. */
+  particleQuality?: 'low' | 'medium' | 'high';
   minParticleRadius?: number;
   maxParticleRadius?: number;
   sizeExponent?: number;
@@ -91,6 +130,10 @@ export interface RingPhysicalOptions {
   albedo?: number;
   roughness?: number;
   iceColor?: readonly [number, number, number];
+  /** Apparent stellar half angle in radians, for the ring penumbra. */
+  starAngularRadius?: number;
+  /** Distance to the star in metres when known. */
+  starDistance?: number;
   seed?: number;
   /** Solve for an effective bulk density at this optical-depth reference. */
   massReference?: { opticalDepth: number; surfaceDensity: number };
@@ -100,6 +143,7 @@ export interface RingPhysicalOptions {
   densityWaves?: readonly RingDensityWave[];
   bendingWaves?: readonly RingBendingWave[];
   moonlets?: readonly RingMoonlet[];
+  edgeModes?: readonly RingEdgeMode[];
   strawRegions?: readonly RingStrawRegion[];
   wake?: false | Partial<RingWakeSettings>;
   straw?: false | Partial<RingStrawSettings>;
@@ -135,6 +179,27 @@ export interface ResolvedRingMoonlet {
   mass: number;
   hillRadius: number;
   angularVelocity: number;
+  radius: number;
+  density: number;
+  inclination: number;
+  eccentricity: number;
+  periapsis: number;
+  gapWidth: number;
+  gapCentre: number;
+  gapIndex: number;
+  inclinationHeight: number;
+  verticalAmplification: number;
+  peaks?: false | { arcLength: number; edge: -1 | 1; maxHeight: number; seed: number };
+  edges: readonly {
+    side: -1 | 1;
+    radius: number;
+    impact: number;
+    speed: number;
+    frequency: number;
+    amplitude: number;
+    wavelength: number;
+    verticalWidth: number;
+  }[];
 }
 export interface RingPhysicalParameters extends Required<
   Pick<
@@ -152,20 +217,31 @@ export interface RingPhysicalParameters extends Required<
     | 'roughness'
     | 'iceColor'
     | 'seed'
+    | 'trackStrength'
+    | 'particleQuality'
+    | 'starAngularRadius'
+    | 'starDistance'
   >
 > {
   readonly mu: number;
   readonly span: number;
   readonly halfThickness: number;
+  readonly waveHeight: number;
+  readonly hasPeaks: boolean;
+  readonly peakExtent: number;
+  readonly ringletChart: Float32Array;
+  readonly bendSlopeBound: number;
+  readonly shadowSamples: number;
   readonly maxBase: number;
   readonly profile: RingProfile;
-  readonly gaps: readonly RingGap[];
-  readonly regions: readonly Required<RingRegion>[];
+  readonly gaps: readonly ResolvedRingGap[];
+  readonly regions: readonly (RingRegion & { edge: number })[];
   readonly densityWaves: readonly ResolvedRingDensityWave[];
   readonly bendingWaves: readonly (Required<Omit<RingBendingWave, 'moonOrbitRadius'>> & {
     patternSpeed: number;
   })[];
   readonly moonlets: readonly ResolvedRingMoonlet[];
+  readonly edgeModes: readonly ResolvedRingEdgeMode[];
   readonly strawRegions: readonly Required<RingStrawRegion>[];
   readonly wake: RingWakeSettings;
   readonly straw: RingStrawSettings;
@@ -206,6 +282,10 @@ export const RING_DEFAULTS: Readonly<
     | 'roughness'
     | 'iceColor'
     | 'seed'
+    | 'trackStrength'
+    | 'particleQuality'
+    | 'starAngularRadius'
+    | 'starDistance'
   >
 >;
 export const RING_GAP_REFERENCES: Readonly<
@@ -295,6 +375,51 @@ export function ringSurface(
   radialSlope: number;
   angularSlope: number;
 };
+export function moonletRelativeCoordinates(
+  r: number,
+  theta: number,
+  z: number,
+  t: number,
+  moonlet: ResolvedRingMoonlet,
+): { x: number; y: number; z: number; vRelative: number };
+export function moonletEdgeWave(
+  theta: number,
+  t: number,
+  moonlet: ResolvedRingMoonlet,
+  side: -1 | 1,
+): { displacement: number; wavelength: number; downstream: number };
+export function moonletVerticalWave(
+  r: number,
+  theta: number,
+  t: number,
+  moonlet: ResolvedRingMoonlet,
+): { height: number; radialSlope: number; angularSlope: number } | null;
+export function verticalPeakField(
+  r: number,
+  theta: number,
+  t: number,
+  p: RingPhysicalParameters,
+): { peakHeight: number; peakFraction: number; peakScaleHeight: number };
+export function ringEdgeNaturalOscillation(
+  theta: number,
+  t: number,
+  mode: ResolvedRingEdgeMode,
+): number;
+export function displacedRingGap(
+  gap: ResolvedRingGap,
+  theta: number,
+  t: number,
+  p: RingPhysicalParameters,
+): ResolvedRingGap;
+export const displacedRingParticleDistribution: typeof particleVerticalDistribution;
+export function verticalStructureShadow(
+  r: number,
+  theta: number,
+  z: number,
+  t: number,
+  starDirection: RingVector,
+  p: RingPhysicalParameters,
+): number;
 export function ringParticlePosition(
   particle: RingParticle,
   t: number,

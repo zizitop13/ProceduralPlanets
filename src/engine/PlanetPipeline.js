@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { NOISE_UNIFORMS_GLSL, NOISE_FUNCTIONS_GLSL } from './noiseGLSL.js';
 import { TOON_GLSL, ATMOSPHERE_GLSL, CLOUD_FIELD_GLSL, SURFACE_GLSL, LIGHTNING_GLSL } from './surfaceGLSL.js';
+import { RING_FOREGROUND_GLSL } from './ringOpticsGLSL.js';
 import { STAR_CORONA_GLSL } from './star.js';
 import { PLANET_PAINT_GLSL } from '../paint/planetPaintGLSL.js';
 
@@ -586,6 +587,10 @@ uniform vec3 uCamPos;
 uniform vec2 uViewScale;        // rendered view / allocated scene target
 uniform float uPixelAngle;
 uniform float uMode;            // 0 planet, 1 gas, 2 star
+uniform vec3 uGasAxis;
+uniform float uGasRingInner, uGasRingOuter;
+uniform bool uPhysicalRings;
+${RING_FOREGROUND_GLSL}
 uniform float uHDROut;          // 1 = write linear HDR (bloom follows)
 uniform float uWaterOn;
 uniform float uCloudsOn;
@@ -1074,6 +1079,19 @@ void main() {
   // cloud with the whole path to the ground painted a coloured band across
   // distant clouds.)
   vec3 ins = atmosphere(ro, rd, surfT, T);
+  if (uPhysicalRings && uAtmoOn > 0.5 && ringBeforeAir(ro, rd)) {
+    // Scene RGB already contains the gas attenuated along its view ray.
+    // Only the sky and atmospheric in-scatter are still behind the ring.
+    ins *= sceneS.a;
+    if (bg) {
+#ifdef PLANET_EMBED
+      bgT *= dot(T, vec3(1.0 / 3.0));
+#else
+      col = scene + (col - scene) * T;
+#endif
+    }
+    T = vec3(1.0);
+  }
   if (clT < 0.999 && uAtmoOn > 0.5) {
     vec2 tm = raySphere(ro, rd, 0.5 * (uCloudBottom + uCloudTop));
     float tS = tm.x > 0.0 ? tm.x : tm.y;
@@ -1349,6 +1367,7 @@ export class PlanetPasses {
       tClouds: { value: pipeline.cloudRT.texture },
       uPixelAngle: { value: 0.001 },
       uMode: { value: 0 },
+      uPhysicalRings: { value: false },
       uHDROut: { value: 0 },
       uWaterOn: { value: 1 },
       uCloudsOn: { value: 1 },
@@ -1900,6 +1919,7 @@ export class PlanetPipeline {
 
     // 3. composite
     setEmbedBlending(composite, embed, opts.depthTest);
+    cu.uPhysicalRings.value = !!opts.physicalRings;
     cu.uMode.value = mode === 'star' ? 2 : mode === 'gas' ? 1 : 0;
     cu.uWaterOn.value = planet && opts.water ? 1 : 0;
     cu.uCloudsOn.value = clouds ? 1 : 0;

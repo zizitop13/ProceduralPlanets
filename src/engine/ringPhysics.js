@@ -21,8 +21,12 @@ export const RING_DEFAULTS = Object.freeze({
   particleDensity: 450,
   albedo: 0.85,
   roughness: 0.65,
-  iceColor: Object.freeze([0.9, 0.92, 0.94]),
+  iceColor: Object.freeze([1, 1, 1]),
   seed: 42055,
+  trackStrength: 1,
+  particleQuality: 'medium',
+  starAngularRadius: 0.005,
+  starDistance: 1e24,
 });
 export const RINGLET_LEVELS = 21;
 export const RINGLET_WAVELENGTH = 1_000_000;
@@ -42,6 +46,7 @@ export const RING_STRUCTURE_LIMITS = Object.freeze({
   densityWaves: 8,
   bendingWaves: 4,
   moonlets: 8,
+  edgeModes: 8,
   strawRegions: 4,
 });
 const WAKE_TILE_SPACINGS = 32;
@@ -138,6 +143,13 @@ export function projectedSize(length, depth, { viewportWidthPx, horizontalFov })
   return depth > 0 ? (viewportWidthPx * length) / (2 * Math.tan(horizontalFov / 2) * depth) : 0;
 }
 export const detailWeight = (pixels) => smoothstep(2, 4, pixels);
+
+// The same phase Jacobian as phaseDetail in ringOpticsGLSL. Derivatives
+// are radians per screen pixel before wrapping at a full turn.
+export function waveFilter(dx, dy) {
+  const pixels = TAU / Math.max(1e-12, Math.hypot(dx, dy));
+  return detailWeight(pixels) * (1 - smoothstep(TAU / 4, TAU / 2, Math.abs(dx) + Math.abs(dy)));
+}
 export const PARTICLE_LOD_THRESHOLDS = Object.freeze([0.5, 2, 8, 30, 100]);
 // Complementary probabilities, with index 0 reserved for the unresolved slab.
 export function particleLOD(diameterPx) {
@@ -171,6 +183,42 @@ export function radialRinglets(r, innerRadius, seed, weight = () => 1) {
   return factor;
 }
 
+// Six consecutive octaves repeat over the longest wavelength of the
+// group. Four 1D rows cover all 21 octaves with >=64 samples per cycle.
+// Only use this shortcut when every octave is resolved.
+export const RINGLET_ROW_WIDTH = 2048;
+export const RINGLET_GROUP = 6;
+export const RINGLET_ROWS = Math.ceil(RINGLET_LEVELS / RINGLET_GROUP);
+function buildRingletChart(seed) {
+  const values = new Float32Array(RINGLET_ROWS * RINGLET_ROW_WIDTH);
+  for (let i = 0; i < RINGLET_LEVELS; i++) {
+    const row = Math.floor(i / RINGLET_GROUP) * RINGLET_ROW_WIDTH;
+    const amplitude = RINGLET_AMPLITUDE * RINGLET_AMPLITUDE_DECAY ** i;
+    const phase = ringletPhase(seed, i);
+    const rate = (TAU * 2 ** (i % RINGLET_GROUP)) / RINGLET_ROW_WIDTH;
+    for (let j = 0; j < RINGLET_ROW_WIDTH; j++)
+      values[row + j] += amplitude * Math.cos(j * rate + phase);
+  }
+  return values;
+}
+
+export function resolvedRinglets(r, p) {
+  let factor = 1,
+    cycles = (r - p.innerRadius) / RINGLET_WAVELENGTH;
+  for (let i = 0; i < RINGLET_ROWS; i++) {
+    const x = fract(cycles) * RINGLET_ROW_WIDTH,
+      j = Math.floor(x),
+      row = i * RINGLET_ROW_WIDTH;
+    factor += mix(
+      p.ringletChart[row + j],
+      p.ringletChart[row + ((j + 1) % RINGLET_ROW_WIDTH)],
+      x - j,
+    );
+    cycles *= 2 ** RINGLET_GROUP;
+  }
+  return factor;
+}
+
 export function radialGap(r, centre, width, opacityReduction) {
   return 1 - opacityReduction * Math.exp(-Math.LN2 * ((2 * (r - centre)) / width) ** 4);
 }
@@ -181,9 +229,13 @@ export function radialTrackDensity(offset, seed) {
   const cell = Math.floor(offset / RING_TRACK_SPACING);
   const centre = RING_TRACK_SPACING * mix(0.28, 0.72, hash01(seed ^ 0x7f4a7c15, cell));
   const distance = Math.abs(offset - cell * RING_TRACK_SPACING - centre);
-  return smoothstep(
-    RING_TRACK_CLEAR_HALF_WIDTH, RING_TRACK_CLEAR_HALF_WIDTH + RING_TRACK_EDGE, distance,
-  ) / RING_TRACK_MEAN;
+  return (
+    smoothstep(
+      RING_TRACK_CLEAR_HALF_WIDTH,
+      RING_TRACK_CLEAR_HALF_WIDTH + RING_TRACK_EDGE,
+      distance,
+    ) / RING_TRACK_MEAN
+  );
 }
 export const orbitalAngularVelocity = (r, { mu }) => Math.sqrt(mu / r ** 3);
 export const orbitalSpeed = (r, p) => r * orbitalAngularVelocity(r, p);
@@ -354,6 +406,161 @@ export function bendingWave(r, theta, t, wave) {
   };
 }
 
+function moonletTangentialDistance(theta, t, moonlet) {
+  const phase = wrapAngle(moonlet.angularVelocity * t);
+  const meanAnomaly = wrapAngle(phase + moonlet.initialPhase - moonlet.periapsis);
+  const longitude = phase + moonlet.initialPhase + 2 * moonlet.eccentricity * Math.sin(meanAnomaly);
+  return moonlet.orbitRadius * wrapAngle(theta - longitude);
+}
+
+export function moonletRelativeCoordinates(r, theta, z, t, moonlet) {
+  const x = r - moonlet.orbitRadius;
+  return {
+    x,
+    y: moonletTangentialDistance(theta, t, moonlet),
+    z,
+    vRelative:
+      moonlet.orbitRadius *
+      moonlet.angularVelocity *
+      Math.expm1(-1.5 * Math.log1p(x / moonlet.orbitRadius)),
+  };
+}
+
+function moonletEncounter(y, edge) {
+  const s = -edge.side * y;
+  if (s <= 0 || s >= 64 * edge.wavelength) return null;
+  const time = s / edge.speed;
+  const longitude = edge.frequency * time;
+  const envelope = Math.exp(-s / (8 * edge.wavelength));
+  return { s, time, longitude, envelope };
+}
+
+export function moonletEdgeWave(theta, t, moonlet, side) {
+  const edge = moonlet.edges[side < 0 ? 0 : 1];
+  if (!edge) return { displacement: 0, wavelength: Infinity, downstream: 0 };
+  const y = moonletTangentialDistance(theta, t, moonlet);
+  const encounter = moonletEncounter(y, edge);
+  return {
+    displacement: encounter
+      ? edge.amplitude * encounter.envelope * Math.sin(encounter.longitude)
+      : 0,
+    wavelength: edge.wavelength,
+    downstream: -side * y,
+  };
+}
+
+export function moonletVerticalWave(r, theta, t, moonlet) {
+  const edge = moonlet.edges[r < moonlet.orbitRadius ? 0 : 1];
+  if (!edge) return null;
+  const x = r - edge.radius;
+  if (Math.abs(x) > 4 * edge.verticalWidth) return null;
+  const y = moonletTangentialDistance(theta, t, moonlet);
+  const sample = moonletEncounter(y, edge);
+  if (!sample) return null;
+  const argument = wrapAngle(moonlet.angularVelocity * (t - sample.time) + moonlet.initialPhase);
+  const z = moonlet.inclinationHeight * Math.sin(argument);
+  const distance = Math.hypot(edge.impact, z);
+  const radial = Math.exp(-0.5 * (x / edge.verticalWidth) ** 2);
+  const amplitude = edge.amplitude * moonlet.verticalAmplification * radial * sample.envelope;
+  const sin = Math.sin(sample.longitude);
+  const cos = Math.cos(sample.longitude);
+  const fraction = z / distance;
+  const height = amplitude * fraction * sin;
+  const fractionSlope =
+    (-moonlet.inclinationHeight * moonlet.angularVelocity * Math.cos(argument) * edge.impact ** 2) /
+    (edge.speed * distance ** 3);
+  const tangentSlope =
+    -edge.side *
+    amplitude *
+    (((fraction * edge.frequency) / edge.speed) * cos +
+      (fractionSlope - fraction / (8 * edge.wavelength)) * sin);
+  return {
+    height,
+    radialSlope: (-height * x) / edge.verticalWidth ** 2,
+    angularSlope: tangentSlope * moonlet.orbitRadius,
+  };
+}
+
+function peakNoise(seed, u, v) {
+  const ix = Math.floor(u),
+    iy = Math.floor(v);
+  const x = smoothstep(0, 1, u - ix),
+    y = smoothstep(0, 1, v - iy);
+  return (
+    2 *
+      mix(
+        mix(hash01(seed, ix, iy), hash01(seed, ix + 1, iy), x),
+        mix(hash01(seed, ix, iy + 1), hash01(seed, ix + 1, iy + 1), x),
+        y,
+      ) -
+    1
+  );
+}
+
+export function verticalPeakField(r, theta, t, p) {
+  let total = 0,
+    height = 0;
+  for (const moonlet of p.moonlets) {
+    const peaks = moonlet.peaks;
+    if (!peaks) continue;
+    const edge = moonlet.edges[peaks.edge < 0 ? 0 : 1];
+    const gap = p.gaps[moonlet.gapIndex];
+    if (Math.abs(r - edge.radius) > 15_000 + (gap?.maxEdgeShift ?? 0)) continue;
+    const y = moonletTangentialDistance(theta, t, moonlet);
+    const s = -peaks.edge * y;
+    if (s < 0 || s > peaks.arcLength) continue;
+    const shifted = gap ? displacedRingGap(gap, theta, t, p) : null;
+    const edgeRadius = shifted ? shifted.centre + (peaks.edge * shifted.width) / 2 : edge.radius;
+    const radial = r - edgeRadius - peaks.edge * 2500;
+    if (Math.abs(radial) > 12_500) continue;
+    const arc =
+      smoothstep(0, 8000, s) * (1 - smoothstep(peaks.arcLength - 8000, peaks.arcLength, s));
+    const row = Math.floor(s / 8000);
+    for (let i = Math.max(0, row - 1); i <= row + 1; i++) {
+      const id = hashPair(peaks.seed, i);
+      const u = s - 8000 * (i + mix(0.25, 0.75, hash01(id, 1)));
+      const v = radial - mix(-2500, 2500, hash01(id, 2));
+      const sigmaU = mix(1000, 10_000, hash01(id, 3)) / 2.35482;
+      const sigmaV = mix(500, 5000, hash01(id, 4)) / 2.35482;
+      const envelope = arc * Math.exp(-0.5 * ((u / sigmaU) ** 2 + (v / sigmaV) ** 2));
+      if (envelope < 1e-5) continue;
+      const fragmentation =
+        1 + 0.25 * peakNoise(id, u / 500, v / 500) + 0.1 * peakNoise(id, u / 100, v / 100);
+      const amplitude = 100 * (peaks.maxHeight / 100) ** hash01(id, 5);
+      const sign = hash01(id, 6) < 0.5 ? -1 : 1;
+      height += sign * Math.min(peaks.maxHeight, amplitude * fragmentation) * envelope;
+      total += envelope;
+    }
+  }
+  const peakHeight = height / Math.max(1, total);
+  return {
+    peakHeight,
+    peakFraction: 0.35 * Math.min(total, 1),
+    peakScaleHeight: Math.max(p.scaleHeight, 0.2 * Math.abs(peakHeight)),
+  };
+}
+
+export function ringEdgeNaturalOscillation(theta, t, mode) {
+  return (
+    mode.amplitude * Math.cos(mode.mode * (theta - wrapAngle(mode.patternSpeed * t)) + mode.phase)
+  );
+}
+
+export function displacedRingGap(gap, theta, t, p) {
+  const moonlet = p.moonlets[gap.moonletIndex];
+  if (!moonlet && !gap.modes.length) return gap;
+  let inner = moonlet ? moonletEdgeWave(theta, t, moonlet, -1).displacement : 0;
+  let outer = moonlet ? moonletEdgeWave(theta, t, moonlet, 1).displacement : 0;
+  for (const mode of gap.modes) {
+    const shift = ringEdgeNaturalOscillation(theta, t, mode);
+    if (mode.edge < 0) inner += shift;
+    else outer += shift;
+  }
+  inner = clamp(inner, -gap.maxEdgeShift, gap.maxEdgeShift);
+  outer = clamp(outer, -gap.maxEdgeShift, gap.maxEdgeShift);
+  return { ...gap, centre: gap.centre + 0.5 * (inner + outer), width: gap.width + outer - inner };
+}
+
 export function ringSurface(r, theta, t, p) {
   let height = 0,
     radialSlope = 0,
@@ -363,6 +570,13 @@ export function ringSurface(r, theta, t, p) {
     height += sample.height;
     radialSlope += sample.radialSlope;
     angularSlope += sample.angularSlope;
+  }
+  for (const moonlet of p.moonlets) {
+    const wave = moonletVerticalWave(r, theta, t, moonlet);
+    if (!wave) continue;
+    height += wave.height;
+    radialSlope += wave.radialSlope;
+    angularSlope += wave.angularSlope;
   }
   const tangentSlope = r > 0 ? angularSlope / r : 0;
   const cos = Math.cos(theta),
@@ -378,16 +592,178 @@ export function ringSurface(r, theta, t, p) {
   return { height, normal, radialSlope, angularSlope };
 }
 
-export function particleVerticalDistribution(r, theta, z, t, p) {
-  const h = z - ringSurface(r, theta, t, p).height;
-  return Math.exp(-0.5 * (h / p.scaleHeight) ** 2) / (Math.sqrt(TAU) * p.scaleHeight);
+export function gaussianDensity(offset, scaleHeight) {
+  return Math.exp(-0.5 * (offset / scaleHeight) ** 2) / (Math.sqrt(TAU) * scaleHeight);
+}
+
+export function ringVerticalProfile(r, theta, t, p) {
+  return { ...ringSurface(r, theta, t, p), ...verticalPeakField(r, theta, t, p) };
+}
+
+export function displacedRingParticleDistribution(r, theta, z, t, p) {
+  const profile = ringVerticalProfile(r, theta, t, p);
+  const h = z - profile.height;
+  return (
+    (1 - profile.peakFraction) * gaussianDensity(h, p.scaleHeight) +
+    profile.peakFraction * gaussianDensity(h - profile.peakHeight, profile.peakScaleHeight)
+  );
+}
+
+export const particleVerticalDistribution = displacedRingParticleDistribution;
+
+export function sampleRingParticleVerticalOffset(particle, r, theta, t, p) {
+  if (!p.hasPeaks) return particle.verticalOffset;
+  const peak = verticalPeakField(r, theta, t, p);
+  return hash01(particle.particleId, 73) < peak.peakFraction
+    ? peak.peakHeight + (particle.verticalOffset * peak.peakScaleHeight) / p.scaleHeight
+    : particle.verticalOffset;
 }
 export function sampleVerticalOffset(scaleHeight, u1, u2) {
   return scaleHeight * Math.sqrt(-2 * Math.log(Math.max(1e-12, u1))) * Math.cos(TAU * u2);
 }
 
+export const STRUCTURE_SHADOW_SAMPLES = Object.freeze({ low: 16, medium: 32, high: 64 });
+export const STRUCTURE_SHADOW_REACH = 2_500_000;
+
+function erf(x) {
+  const u = 1 / (1 + 0.3275911 * Math.abs(x));
+  return (
+    Math.sign(x) *
+    (1 -
+      ((((1.061405429 * u - 1.453152027) * u + 1.421413741) * u - 0.284496736) * u + 0.254829592) *
+        u *
+        Math.exp(-x * x))
+  );
+}
+
+export function gaussianColumn(from, to, scale, length) {
+  const difference = to - from;
+  return Math.abs(difference) < 0.01 * scale
+    ? length * gaussianDensity(0.5 * (from + to), scale)
+    : (length * Math.abs(erf(to / (Math.SQRT2 * scale)) - erf(from / (Math.SQRT2 * scale)))) /
+        (2 * Math.abs(difference));
+}
+
+export function verticalStructureShadow(r, theta, z, t, starDirection, p) {
+  const bound = p.waveHeight + p.peakExtent;
+  if (bound < 1) return 1;
+  const [sx, sy, sz] = starDirection;
+  const radial = sx * Math.cos(theta) + sz * Math.sin(theta);
+  const tangent = -sx * Math.sin(theta) + sz * Math.cos(theta);
+  const reach = Math.min(
+    STRUCTURE_SHADOW_REACH,
+    (bound + Math.abs(z) + 4 * p.scaleHeight) / Math.max(1e-12, Math.abs(sy)),
+  );
+  const radialReach = reach * Math.abs(radial) + reach ** 2 / (2 * r);
+  const nearWave =
+    Math.abs(sy) <= p.bendSlopeBound &&
+    p.bendingWaves.some((wave) => {
+      const downstream = (r - wave.radius) * wave.direction;
+      return downstream >= -radialReach && downstream <= radialReach + 13 * wave.dampingLength;
+    });
+  const nearMoonlet = p.moonlets.some((moonlet) => {
+    if (!moonlet.edges.length) return false;
+    const shift = p.gaps[moonlet.gapIndex]?.maxEdgeShift ?? 0;
+    if (
+      !moonlet.edges.some(
+        (edge) =>
+          Math.abs(r - edge.radius) <=
+          radialReach + shift + Math.max(15_000, 4 * edge.verticalWidth),
+      )
+    )
+      return false;
+    const y = moonletTangentialDistance(theta, t, moonlet);
+    const arc = Math.max(
+      moonlet.peaks?.arcLength ?? 0,
+      ...moonlet.edges.map((edge) => 64 * edge.wavelength),
+    );
+    return Math.abs(y) < arc + reach * Math.abs(tangent);
+  });
+  if (!nearWave && !nearMoonlet) return 1;
+  // The local slab already accounts for the receiving material; start
+  // beyond its nearby overburden and integrate the disturbed column only.
+  const start = Math.min(250, (4 * p.scaleHeight) / Math.max(0.01, Math.abs(sy)));
+  if (reach <= start) return 1;
+  // A low sun can place the occluder hundreds of kilometres away. Spend
+  // three quarters of the samples around the displaced peak corridor.
+  let focus;
+  if (p.hasPeaks && Math.abs(radial) > 0.1) {
+    for (const moon of p.moonlets) {
+      if (!moon.peaks) continue;
+      const side = moon.peaks.edge;
+      let distance = 0;
+      for (let k = 0; k < 3; k++) {
+        const a = theta + Math.atan2(tangent * distance, r + radial * distance);
+        const gap = displacedRingGap(p.gaps[moon.gapIndex], a, t, p);
+        const centre = gap.centre + side * (0.5 * gap.width + 2500);
+        distance += (centre - Math.hypot(r + radial * distance, tangent * distance)) / radial;
+        distance = clamp(distance, start, reach);
+      }
+      const half = 9000 / Math.abs(radial);
+      if (reach - start <= 2 * half) continue;
+      focus = [Math.max(start, distance - half), Math.min(reach, distance + half)];
+      break;
+    }
+  }
+  const sample = (distance) => {
+    const r2 = Math.hypot(r + radial * distance, tangent * distance);
+    const a2 = theta + Math.atan2(tangent * distance, r + radial * distance);
+    const profile = ringVerticalProfile(r2, a2, t, p);
+    const height = z + sy * distance - profile.height;
+    return { ...profile, r: r2, theta: a2, peak: height - profile.peakHeight, z: height };
+  };
+  let opticalDepth = 0,
+    last = start,
+    before = sample(start);
+  for (let i = 1; i <= p.shadowSamples && opticalDepth < 16; i++) {
+    const f = i / p.shadowSamples;
+    const distance = !focus
+      ? mix(start, reach, f * f)
+      : f < 0.125
+        ? mix(start, focus[0], f * 8)
+        : f > 0.875
+          ? mix(focus[1], reach, f * 8 - 7)
+          : mix(focus[0], focus[1], (f - 0.125) / 0.75);
+    const current = sample(distance);
+    const midpoint = sample(0.5 * (last + distance));
+    // Count a second crossing or a return toward the layer. The optical
+    // scattering term already accounts for the receiving slab itself.
+    const returning = before.z * (current.z - before.z) < 0;
+    if (returning || midpoint.peakFraction > 0) {
+      let tau = baseOpticalDepth(midpoint.r, p);
+      for (const gap of p.gaps) {
+        const shifted = displacedRingGap(gap, midpoint.theta, t, p);
+        tau *= radialGap(midpoint.r, shifted.centre, shifted.width, shifted.opacityReduction);
+      }
+      const length = distance - last;
+      opticalDepth +=
+        tau *
+        ((returning
+          ? (1 - midpoint.peakFraction) * gaussianColumn(before.z, current.z, p.scaleHeight, length)
+          : 0) +
+          midpoint.peakFraction *
+            gaussianColumn(before.peak, current.peak, midpoint.peakScaleHeight, length));
+    }
+    last = distance;
+    before = current;
+  }
+  return Math.exp(-opticalDepth);
+}
+
 export function opticalTransmission(opticalDepth, cosine) {
   return opticalDepth === 0 ? 1 : Math.exp(-opticalDepth / Math.abs(cosine));
+}
+
+export function normalizeRingMaterialProbabilities(weights) {
+  const sum = weights.reduce((total, weight) => total + weight, 0);
+  if (
+    weights.length !== 7 ||
+    !(sum > 0) ||
+    weights.some((weight) => weight < 0 || !Number.isFinite(weight))
+  ) {
+    throw new RangeError('Ring material probabilities require seven finite nonnegative weights');
+  }
+  return weights.map((weight) => weight / sum);
 }
 
 // Sample a Poisson count by adding unit-rate exponential interarrival times.
@@ -507,10 +883,9 @@ export function strawStructure(r, theta, t, coverage, p) {
 
 export function moonletPropeller(r, theta, t, moonlet) {
   const x = r - moonlet.orbitRadius;
-  const y =
-    moonlet.orbitRadius *
-    wrapAngle(theta - moonlet.initialPhase - wrapAngle(moonlet.angularVelocity * t));
   const hill = moonlet.hillRadius;
+  if (Math.abs(x) > 10 * hill) return 1;
+  const y = moonletTangentialDistance(theta, t, moonlet);
   const lobe = (sign) =>
     Math.exp(
       -0.5 * (((x - sign * 2 * hill) / hill) ** 2 + ((y + sign * 10 * hill) / (30 * hill)) ** 2),
@@ -527,9 +902,12 @@ export function waveStrawCoverage(wave) {
 export function ringOpticalDepth(r, theta, t, p) {
   const base = baseOpticalDepth(r, p);
   if (base === 0) return 0;
-  let depth = base * radialTrackDensity(r - p.innerRadius, p.seed)
-    * radialRinglets(r, p.innerRadius, p.seed);
-  for (const gap of p.gaps) depth *= radialGap(r, gap.centre, gap.width, gap.opacityReduction);
+  let depth = base * mix(1, radialTrackDensity(r - p.innerRadius, p.seed), p.trackStrength);
+  if (p.ringletsEnabled !== false) depth *= resolvedRinglets(r, p);
+  for (const gap of p.gaps) {
+    const boundary = displacedRingGap(gap, theta, t, p);
+    depth *= radialGap(r, boundary.centre, boundary.width, gap.opacityReduction);
+  }
   if (depth === 0) return 0;
   let coverage = 0;
   for (const wave of p.densityWaves) {
@@ -554,6 +932,146 @@ function checkRegionalBounds({ inner, outer, edge }) {
   );
 }
 
+function prepareMoonlet(definition, p, index) {
+  const {
+    orbitRadius,
+    initialPhase = 0,
+    radius = 100,
+    density = 400,
+    inclination = (0.0036 * Math.PI) / 180,
+    eccentricity = definition.gapWidth > 0 ? 0.00003 : 0,
+    periapsis = 0,
+    verticalAmplification = 1,
+  } = definition;
+  if (!(orbitRadius >= p.innerRadius && orbitRadius <= p.outerRadius)) return null;
+  const mass = definition.mass ?? ((TAU * 2) / 3) * radius ** 3 * density;
+  if (
+    ![mass, radius, density].every((value) => value > 0 && Number.isFinite(value)) ||
+    ![initialPhase, inclination, periapsis, verticalAmplification, eccentricity].every(
+      Number.isFinite,
+    ) ||
+    Math.abs(inclination) >= Math.PI / 2 ||
+    verticalAmplification < 0 ||
+    eccentricity < 0 ||
+    eccentricity >= 0.05
+  )
+    throw new RangeError('Invalid embedded moonlet');
+  const hillRadius = orbitRadius * Math.cbrt(mass / (3 * p.planetMass));
+  const angularVelocity = orbitalAngularVelocity(orbitRadius, p);
+  let gap = p.gaps.find(({ centre, width }) => Math.abs(orbitRadius - centre) < width / 2);
+  if (!gap && definition.gapWidth > 0) {
+    if (p.gaps.length === RING_STRUCTURE_LIMITS.gaps) throw new RangeError('Too many ring gaps');
+    gap = { centre: orbitRadius, width: definition.gapWidth, opacityReduction: 1 };
+    p.gaps.push(gap);
+  }
+  const gapWidth = gap?.width ?? definition.gapWidth ?? 0;
+  if (!(gapWidth >= 0 && Number.isFinite(gapWidth)))
+    throw new RangeError('Invalid moonlet gap width');
+  const gapCentre = gap?.centre ?? orbitRadius;
+  const edges =
+    gapWidth > 0
+      ? [-1, 1].map((side) => {
+          const edgeRadius = gapCentre + (side * gapWidth) / 2;
+          if (!(edgeRadius > 0)) throw new RangeError('Invalid moonlet gap boundary');
+          const impact = Math.abs(edgeRadius - orbitRadius),
+            frequency = orbitalAngularVelocity(edgeRadius, p);
+          const speed = Math.max(
+            0.01,
+            Math.abs(
+              orbitRadius *
+                angularVelocity *
+                Math.expm1(-1.5 * Math.log1p((edgeRadius - orbitRadius) / orbitRadius)),
+            ),
+          );
+          // Inside 3 Hill radii use a softened, bounded response through the encounter.
+          const close = 1 - smoothstep(2 * hillRadius, 3 * hillRadius, impact);
+          const effectiveImpact = Math.hypot(impact, hillRadius * close);
+          const impulse = (2 * p.gravitationalConstant * mass) / (effectiveImpact * speed);
+          const amplitude = mix(
+            impulse / frequency,
+            Math.min(impulse / frequency, 2 * hillRadius),
+            close,
+          );
+          return {
+            side,
+            radius: edgeRadius,
+            impact,
+            frequency,
+            speed,
+            amplitude,
+            wavelength: (TAU * speed) / frequency,
+            verticalWidth: clamp(0.18 * gapWidth, 1000, 10_000),
+          };
+        })
+      : [];
+  const peaks = definition.peaks && {
+    arcLength: 20_000_000,
+    edge: -1,
+    maxHeight: 3500,
+    ...definition.peaks,
+    seed: hashPair(p.seed ^ 0x81152693, index),
+  };
+  if (
+    peaks &&
+    (!edges.length ||
+      ![-1, 1].includes(peaks.edge) ||
+      !Number.isFinite(peaks.arcLength) ||
+      peaks.arcLength < 16_000 ||
+      peaks.arcLength > Math.PI * orbitRadius ||
+      !(peaks.maxHeight >= 100 && peaks.maxHeight <= 3500))
+  )
+    throw new RangeError('Invalid moonlet peak arc');
+  return {
+    orbitRadius,
+    initialPhase,
+    mass,
+    radius,
+    density,
+    inclination,
+    eccentricity,
+    periapsis,
+    gapWidth,
+    gapCentre,
+    gapIndex: p.gaps.indexOf(gap),
+    hillRadius,
+    angularVelocity,
+    verticalAmplification,
+    edges,
+    peaks,
+    inclinationHeight: orbitRadius * Math.sin(inclination),
+  };
+}
+
+function prepareEdgeMode(mode, p) {
+  const {
+    gapCentre,
+    edge,
+    mode: lobes,
+    amplitude,
+    phase = 0,
+    moonOrbitRadius,
+    resonanceRadius,
+  } = mode;
+  const gapIndex = p.gaps.findIndex((gap) => gap.centre === gapCentre);
+  if (
+    gapIndex < 0 ||
+    ![-1, 1].includes(edge) ||
+    !Number.isInteger(lobes) ||
+    lobes < 1 ||
+    !(amplitude >= 0 && Number.isFinite(amplitude)) ||
+    !Number.isFinite(phase)
+  )
+    throw new RangeError('Invalid ring edge oscillation');
+  const patternSpeed =
+    moonOrbitRadius !== undefined
+      ? orbitalAngularVelocity(moonOrbitRadius, p)
+      : resonanceRadius !== undefined && lobes > 1
+        ? orbitalAngularVelocity(resonanceRadius, p) * (1 - 1 / lobes)
+        : mode.patternSpeed;
+  if (!Number.isFinite(patternSpeed)) throw new RangeError('Ring edge mode needs a pattern speed');
+  return { gapIndex, edge, mode: lobes, amplitude, phase, patternSpeed };
+}
+
 /** Resolve physical parameters and derive the coupled size/density fields. */
 export function createRingPhysicalParameters(options) {
   const { innerRadius, outerRadius } = options;
@@ -568,7 +1086,8 @@ export function createRingPhysicalParameters(options) {
     ) ||
     p.maxParticleRadius <= p.minParticleRadius ||
     !Number.isFinite(p.sizeExponent) ||
-    ![p.albedo, p.roughness, ...p.iceColor].every((x) => x >= 0 && x <= 1) ||
+    !(p.starDistance > 0 && p.starAngularRadius >= 0 && p.starAngularRadius < Math.PI / 2) ||
+    ![p.trackStrength, p.albedo, p.roughness, ...p.iceColor].every((x) => x >= 0 && x <= 1) ||
     !Number.isInteger(p.seed) ||
     p.iceColor.length !== 3
   )
@@ -624,7 +1143,13 @@ export function createRingPhysicalParameters(options) {
     )
   )
     throw new RangeError('Invalid ring gap');
-  p.regions = (options.regions ?? []).map((region) => ({ edge: 0, ...region }));
+  p.regions = (options.regions ?? []).map((region) => ({
+    edge: 0,
+    ...region,
+    materialProbabilities:
+      region.materialProbabilities &&
+      normalizeRingMaterialProbabilities(region.materialProbabilities),
+  }));
   p.strawRegions = (options.strawRegions ?? []).map((region) => ({ edge: 0, ...region }));
   if (
     p.regions.some(
@@ -666,21 +1191,26 @@ export function createRingPhysicalParameters(options) {
     })
     .filter((wave) => wave.radius >= innerRadius && wave.radius <= outerRadius);
   p.moonlets = (options.moonlets ?? [])
-    .map((moonlet) => {
-      const { orbitRadius, initialPhase = 0, radius = 100, density = 450 } = moonlet;
-      if (!(orbitRadius >= innerRadius && orbitRadius <= outerRadius)) return null;
-      const mass = moonlet.mass ?? ((4 * Math.PI) / 3) * radius ** 3 * density;
-      if (!(mass > 0 && Number.isFinite(mass) && Number.isFinite(initialPhase)))
-        throw new RangeError('Invalid embedded moonlet');
-      return {
-        orbitRadius,
-        initialPhase,
-        mass,
-        hillRadius: orbitRadius * Math.cbrt(mass / (3 * p.planetMass)),
-        angularVelocity: orbitalAngularVelocity(orbitRadius, p),
-      };
-    })
+    .map((moonlet, i) => prepareMoonlet(moonlet, p, i))
     .filter(Boolean);
+  p.edgeModes = (options.edgeModes ?? []).map((mode) => prepareEdgeMode(mode, p));
+  p.gaps = p.gaps.map((gap, i, gaps) => {
+    // Divide the clearance between neighbouring nominal boundaries so neither
+    // edge can close the gap or cross into another authored gap.
+    const clearance = Math.min(
+      gap.centre - gap.width / 2 - innerRadius,
+      outerRadius - (gap.centre + gap.width / 2),
+      ...gaps.map((other, j) =>
+        i === j ? Infinity : Math.abs(gap.centre - other.centre) - 0.5 * (gap.width + other.width),
+      ),
+    );
+    return {
+      ...gap,
+      maxEdgeShift: Math.max(0, Math.min(0.24 * gap.width, 0.45 * clearance)),
+      moonletIndex: p.moonlets.findIndex((moonlet) => moonlet.gapCentre === gap.centre),
+      modes: p.edgeModes.filter((mode) => mode.gapIndex === i),
+    };
+  });
   p.wake = { ...WAKE_DEFAULTS, ...options.wake };
   p.straw = { ...STRAW_DEFAULTS, ...options.straw };
   if (!(
@@ -707,14 +1237,47 @@ export function createRingPhysicalParameters(options) {
     p.straw.fragmentationAmplitude <= 1
   ))
     throw new RangeError('Invalid ring cluster parameters');
+  p.ringletChart = buildRingletChart(p.seed);
   p.bins = particleSizeBins(p);
   // Capacity protects the fixed-size shader uniform arrays. Default: 16 bins.
   if (p.bins.length > 32)
     throw new RangeError('At most eight decades of particle sizes are supported');
-  p.halfThickness =
-    4 * p.scaleHeight +
-    p.maxParticleRadius +
-    p.bendingWaves.reduce((sum, wave) => sum + wave.amplitude, 0);
+  // Bound |grad h| using max(s exp(1-s)) = 1 and max(s² exp(1-s)) = 4/e.
+  // Steeper rays cannot cross the bending sheet a second time.
+  p.bendSlopeBound = p.bendingWaves.reduce(
+    (sum, wave) =>
+      sum +
+      wave.amplitude *
+        (Math.E / wave.dampingLength +
+          TAU / wave.wavelength +
+          (4 / Math.E) * Math.abs(wave.chirp) * wave.dampingLength +
+          wave.mode / p.innerRadius),
+    0,
+  );
+  p.waveHeight = p.bendingWaves.reduce((sum, wave) => sum + wave.amplitude, 0);
+  p.waveHeight += p.moonlets.reduce(
+    (sum, moonlet) =>
+      sum +
+      Math.max(
+        0,
+        ...moonlet.edges.map(
+          (edge) =>
+            (edge.amplitude * moonlet.verticalAmplification * Math.abs(moonlet.inclinationHeight)) /
+            Math.hypot(edge.impact, moonlet.inclinationHeight),
+        ),
+      ),
+    0,
+  );
+  p.hasPeaks = p.moonlets.some((moonlet) => moonlet.peaks);
+  p.peakExtent = Math.max(
+    0,
+    ...p.moonlets.map(({ peaks }) =>
+      peaks ? peaks.maxHeight + 4 * Math.max(p.scaleHeight, 0.2 * peaks.maxHeight) : 0,
+    ),
+  );
+  p.shadowSamples =
+    STRUCTURE_SHADOW_SAMPLES[options.particleQuality] ?? STRUCTURE_SHADOW_SAMPLES.medium;
+  p.halfThickness = p.waveHeight + p.maxParticleRadius + Math.max(p.peakExtent, 4 * p.scaleHeight);
   const maxBase = Math.max(
     mix(1.9, RING_OPTICAL_DEPTH.denseB, referenceMix) * opacityScale,
     ...p.regions.map((region) => region.opticalDepth),
@@ -821,7 +1384,10 @@ export function chunkOpticalDepthBound(r1, r2, p) {
   const wakeBound = p.wakeTile
     ? (1 + 3 * strength) / (1 - strength + 4 * strength * p.wakeTile.mean)
     : 1;
-  return bound * (1 + RINGLET_LIMIT) * waveBound * wakeBound * (p.strawTile ? strawBound : 1) / RING_TRACK_MEAN;
+  return (
+    (bound * (1 + RINGLET_LIMIT) * waveBound * wakeBound * (p.strawTile ? strawBound : 1)) /
+    RING_TRACK_MEAN
+  );
 }
 
 export function generateParticleCandidates(chunk, bin, p) {
@@ -868,7 +1434,13 @@ export function particleOrbitalAngle(particle, seconds) {
 export function ringParticlePosition(particle, seconds, p) {
   const { r } = particle.initialOrbitalPosition;
   const theta = particleOrbitalAngle(particle, seconds);
-  return { r, theta, z: ringSurface(r, theta, seconds, p).height + particle.verticalOffset };
+  return {
+    r,
+    theta,
+    z:
+      ringSurface(r, theta, seconds, p).height +
+      sampleRingParticleVerticalOffset(particle, r, theta, seconds, p),
+  };
 }
 
 export function generateParticlePopulation(chunk, bin, p, seconds = 0) {

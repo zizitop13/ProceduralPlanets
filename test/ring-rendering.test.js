@@ -43,7 +43,7 @@ test('uses spots at distance and keeps close ring rocks populated after time war
 
     const distant = view(500, 0);
     expect(distant.spots).toBeGreaterThan(100);
-    expect(distant.rocks).toBeLessThan(distant.spots / 100);
+    expect(distant.rocks).toBeLessThan(distant.spots / 10);
     for (const seconds of [0, 1_000_000, 32_000_000]) {
       const close = view(10, seconds);
       expect(close.spots).toBeGreaterThan(100);

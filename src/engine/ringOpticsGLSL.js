@@ -2,6 +2,9 @@ import {
   RINGLET_AMPLITUDE,
   RINGLET_AMPLITUDE_DECAY,
   RINGLET_LEVELS,
+  RINGLET_GROUP,
+  RINGLET_ROW_WIDTH,
+  RINGLET_ROWS,
   RINGLET_WAVELENGTH,
   RING_OPTICAL_DEPTH,
   RING_STRUCTURE_LIMITS,
@@ -10,11 +13,27 @@ import {
   RING_TRACK_MEAN,
   RING_TRACK_SPACING,
 } from './ringPhysics.js';
+import { RING_DEBUG_GLSL } from './ringDebug.js';
+import { RING_DISTURBANCES_GLSL, RING_STRUCTURE_SHADOW_GLSL } from './ringDisturbancesGLSL.js';
 
 // The GPU mirror consumes the resolved SI model and the very same Poisson
 // coverage maps as the CPU. Offsets in .x below are physical distances from
 // a double-precision radial anchor, never texture or camera screen positions.
+// Both the gas pass and the composite must agree on which side of the
+// atmosphere the ring lies, even where an unobscured gap crosses the limb.
+export const RING_FOREGROUND_GLSL = /* glsl */ `
+bool ringBeforeAir(vec3 origin, vec3 ray) {
+  float slope = dot(ray, uGasAxis);
+  if (abs(slope) < 1e-8) return false;
+  float t = -dot(origin, uGasAxis) / slope;
+  if (t <= 0.0 || t >= raySphere(origin, ray, uAtmoTop).x) return false;
+  float r = length(origin + t * ray) / uRadius;
+  return r >= uGasRingInner && r <= uGasRingOuter;
+}
+`;
+
 export const RING_OPTICS_GLSL = /* glsl */ `
+${RING_DEBUG_GLSL}
 #define PR_GAPS ${RING_STRUCTURE_LIMITS.gaps}
 #define PR_REGIONS ${RING_STRUCTURE_LIMITS.regions}
 #define PR_WAVES ${RING_STRUCTURE_LIMITS.densityWaves}
@@ -36,6 +55,7 @@ uniform mat4 uPRProj, uPRInvProj;
 uniform float uPRFocalPx;
 uniform float uPRNear;
 uniform float uPRRingletCycles[${RINGLET_LEVELS}];
+uniform float uPRTrackStrength;
 uniform vec2 uPRTrackAnchor;  // radial track index and remainder at the anchor
 uniform float uPRWakeRow, uPRWakeWidth;
 
@@ -48,12 +68,13 @@ uniform vec3 uPRMoon[PR_MOONS];
 uniform vec4 uPRStrawRegion[PR_STRAW_REGIONS];
 uniform vec4 uPRBins[32];    // min radius, max radius, optical fraction, explicit render range (m)
 uniform float uPRSizeExponent;
-uniform sampler2D uPRWakeMap, uPRStrawMap;
+uniform sampler2D uPRWakeMap, uPRStrawMap, uPRRingletChart;
 uniform vec4 uPRWake;        // mean coverage (-1 off), strength, start τ, end τ
 uniform vec4 uPRWakeSpacing; // min, max, critical-wavelength multiplier times G, tile size in spacings
 uniform vec2 uPRWakeChart;   // anchor remainder and radial chart width
 uniform vec3 uPRStraw;       // mean coverage (-1 off), density multiplier minus one, longitude repeats
 uniform float uPRStrawStart, uPRStrawSize;
+uniform int uPRVolumeSamples, uPRStellarSamples;
 uniform float uPRWakeSamples[8], uPRStrawSamples[8];
 
 uint ringHash32(uint n) {
@@ -69,6 +90,8 @@ struct RingPoint {
   float dr;    // r - anchor, metres (keeps metre-scale structure precise)
   float theta; // signed longitude relative to the anchor
 };
+
+${RING_DISTURBANCES_GLSL}
 
 RingPoint physicalCoordinates(vec2 offset) {
   float x = uPRScale.y + offset.x;
@@ -108,9 +131,44 @@ float ringFilteredCos(float phase, float weight, int sampleIndex, float rotation
   return mix(cos(ringTurn * (float(sampleIndex) / 8.0 + rotation)), cos(phase), weight);
 }
 
+// Phase and gradient use the same local origin, including at a chart boundary.
+vec4 ringWaveState(RingPoint p, vec2 dr, vec2 da, int i) {
+  vec4 config = uPRWave[i], phaseConfig = uPRWavePhase[i];
+  float delta = config.z * (p.dr - config.x);
+  float x = phaseConfig.w + delta;
+  float s = x / phaseConfig.y;
+  if (s < 0.0 || s > 9.0) return vec4(0.0);
+  float k = phaseConfig.x * x;
+  float quadratic = phaseConfig.x * delta * (phaseConfig.w + 0.5 * delta);
+  float phase = ringWrap(config.y * p.theta + phaseConfig.z + quadratic);
+  float amplitude = config.w * s * exp((1.0 - s * s * s) / 3.0);
+  float weight = phaseDetail(k * config.z * dr + config.y * da);
+  return vec4(phase, k, amplitude, weight);
+}
+
+vec3 ringWaveDiagnostic(RingPoint p, vec2 dr, vec2 da) {
+  vec4 strongest = vec4(0.0);
+  for (int i = 0; i < uPRWaveCount; i++) {
+    vec4 state = ringWaveState(p, dr, da, i);
+    if (state.z > strongest.z) strongest = state;
+  }
+  if (strongest.z <= 0.0) return vec3(0.0);
+  float wavelength = ringTurn / max(abs(strongest.y), 1e-8);
+  return vec3(fract(strongest.x / ringTurn), clamp(log2(1.0 + wavelength) / 20.0, 0.0, 1.0), strongest.w);
+}
+
 float physicalRinglets(RingPoint p, vec2 radialDerivative, int sampleIndex) {
   float amplitude = ${RINGLET_AMPLITUDE}, scale = 1.0 / ${RINGLET_WAVELENGTH.toFixed(1)};
   float field = 1.0;
+  if (abs(radialDerivative.x) + abs(radialDerivative.y) <= ${0.25 * RINGLET_WAVELENGTH * 2 ** (1 - RINGLET_LEVELS)}) {
+    for (int row = 0; row < ${RINGLET_ROWS}; row++) {
+      float cycle = uPRRingletCycles[row * ${RINGLET_GROUP}] + p.dr * scale;
+      vec2 uv = vec2(fract(cycle) + ${0.5 / RINGLET_ROW_WIDTH}, (float(row) + 0.5) / ${RINGLET_ROWS}.0);
+      field += textureLod(uPRRingletChart, uv, 0.0).r;
+      scale *= ${2 ** RINGLET_GROUP}.0;
+    }
+    return field;
+  }
   for (int i = 0; i < ${RINGLET_LEVELS}; i++) {
     float phase = ringTurn * fract(fract(p.dr * scale) + uPRRingletCycles[i] + ringHash01(uPRSeed, uint(i)));
     float weight = phaseDetail(ringTurn * scale * radialDerivative);
@@ -138,6 +196,10 @@ vec3 ringHeight(RingPoint p) {
     height += config.w * vec3(envelope * sn,
       config.z * (decay * (1.0 - s) * sn / phaseConfig.w + envelope * cs * (phaseConfig.x + phaseConfig.y * x)),
       envelope * config.y * cs / (uPRScale.y + p.dr));
+  }
+  for (int i = 0; i < uPRMoonCount; i++) {
+    vec3 wave = ringMoonHeight(p, i);
+    height += vec3(wave.xy, wave.z / max(1.0, uPRScale.y + p.dr));
   }
   return height;
 }
@@ -183,6 +245,8 @@ float ringGapAt(float dr, vec3 gap) {
   return 1.0 - gap.z * exp(-0.69314718056 * (x * x) * (x * x));
 }
 
+${RING_STRUCTURE_SHADOW_GLSL}
+
 float ringTrackDensity(float dr, vec2 derivative) {
   const float spacing = ${RING_TRACK_SPACING.toFixed(1)};
   const float clearWidth = ${RING_TRACK_CLEAR_HALF_WIDTH.toFixed(1)};
@@ -195,23 +259,20 @@ float ringTrackDensity(float dr, vec2 derivative) {
   float centre = spacing * mix(0.28, 0.72, ringHash01(uPRSeed ^ 0x7f4a7c15u, id));
   float distance = abs(offset - cell * spacing - centre);
   float track = smoothstep(clearWidth, clearWidth + edge, distance) / ${RING_TRACK_MEAN};
-  return mix(1.0, track, detail);
+  return mix(1.0, track, detail * uPRTrackStrength);
 }
 
 float physicalDepth(RingPoint p, vec2 radialDerivative, vec2 angularDerivative, float footprint, int sampleIndex) {
   float base = physicalBase(p.dr);
   if (base == 0.0) return 0.0;
-  float depth = base * ringTrackDensity(p.dr, radialDerivative) * physicalRinglets(p, radialDerivative, sampleIndex);
+  float depth = base * ringTrackDensity(p.dr, radialDerivative);
+  if (ringFeatureEnabled(PR_RINGLETS)) depth *= physicalRinglets(p, radialDerivative, sampleIndex);
   float coverage = 0.0;
   for (int i = 0; i < uPRWaveCount; i++) {
-    vec4 config = uPRWave[i], phaseConfig = uPRWavePhase[i];
-    float x = config.z * (p.dr - config.x), s = x / phaseConfig.y;
-    if (x < 0.0 || s > 9.0) continue;
-    float k = phaseConfig.x * x;
-    float phase = ringWrap(config.y * p.theta + phaseConfig.z + 0.5 * k * x);
-    float amplitude = config.w * s * exp((1.0 - s * s * s) / 3.0);
-    float w = phaseDetail(k * config.z * radialDerivative + config.y * angularDerivative);
-    float c = ringFilteredCos(phase, w, (3 * sampleIndex) % 8, ringHash01(uPRSeed, uint(i + 300)));
+    vec4 state = ringWaveState(p, radialDerivative, angularDerivative, i);
+    float amplitude = state.z;
+    if (amplitude <= 0.0) continue;
+    float c = ringFilteredCos(state.x, state.w, (3 * sampleIndex) % 8, ringHash01(uPRSeed, uint(i + 300)));
     depth *= 1.0 + amplitude * c;
     coverage = max(coverage, smoothstep(0.30, 0.60, amplitude) * smoothstep(0.15, 0.85, 0.5 * (1.0 - c)));
   }
@@ -255,20 +316,22 @@ float physicalDepth(RingPoint p, vec2 radialDerivative, vec2 angularDerivative, 
 // is reduced in this space, so dense clusters do not fill in transparent gaps.
 vec2 ringMoments(float tau, vec3 incidence) {
   float view = tau * incidence.x, sun = tau * incidence.y;
-  float transmission = exp(-view);
+  float transmission = exp(-min(view, 16.0));
   float scatter = view / max(view + sun, 1e-18) * (1.0 - exp(-view - sun));
-  if (incidence.z < 0.0) {
+  if (incidence.z < 1.0) {
     float delta = sun - view;
-    scatter = abs(delta) < 0.001 ? view * transmission : view / delta * (transmission - exp(-sun));
+    float transmitted = abs(delta) < 0.001 ? view * exp(-view) : view / delta * (exp(-view) - exp(-sun));
+    scatter = mix(transmitted, scatter, incidence.z);
   }
   return vec2(transmission, max(scatter, 0.0));
 }
 
 bool ringGapUnresolved(vec3 gap, float width) { return gap.y < 2.0 * width; }
-vec2 ringGapMoments(float depth, float r, float rCentre, float width, vec3 incidence) {
+vec2 ringGapMoments(float depth, RingPoint point, float rCentre, float width, vec3 incidence) {
+  float r = point.dr;
   float resolved = 1.0;
   for (int i = 0; i < uPRGapCount; i++) {
-    vec3 gap = uPRGap[i];
+    vec3 gap = physicalGap(point, i);
     if (!ringGapUnresolved(gap, width)) resolved *= ringGapAt(r, gap);
   }
   vec2 result = ringMoments(depth * resolved, incidence);
@@ -276,7 +339,7 @@ vec2 ringGapMoments(float depth, float r, float rCentre, float width, vec3 incid
   // This importance quadrature preserves integrated transmission even when
   // ordinary pixel samples would all miss a metre-wide transparent gap.
   for (int i = 0; i < uPRGapCount; i++) {
-    vec3 gap = uPRGap[i];
+    vec3 gap = physicalGap(point, i);
     if (!ringGapUnresolved(gap, width)) continue;
     float lo = max(rCentre - 0.5 * width, gap.x - gap.y) - gap.x;
     float hi = min(rCentre + 0.5 * width, gap.x + gap.y) - gap.x;
@@ -285,7 +348,8 @@ vec2 ringGapMoments(float depth, float r, float rCentre, float width, vec3 incid
     for (int j = 0; j < 8; j++) {
       float x = mix(lo, hi, (float(j) + 0.5) / 8.0), prior = resolved;
       for (int k = 0; k < i; k++) {
-        if (ringGapUnresolved(uPRGap[k], width)) prior *= ringGapAt(x + gap.x, uPRGap[k]);
+        vec3 previous = physicalGap(point, k);
+        if (ringGapUnresolved(previous, width)) prior *= ringGapAt(x + gap.x, previous);
       }
       float a = 2.0 * x / gap.y;
       float depletion = 1.0 - gap.z * exp(-0.69314718056 * a * a * a * a);
@@ -333,7 +397,7 @@ vec2 physicalRingMoments(RingPoint p, vec2 dr, vec2 da, float footprint, vec3 in
     vec2 offset = ringSampleOffset(i);
     RingPoint samplePoint = RingPoint(p.dr + dot(dr, offset), ringWrap(p.theta + dot(da, offset)));
     float depth = physicalDepth(samplePoint, dr, da, footprint, i) * unresolved;
-    result += ringGapMoments(depth, samplePoint.dr, p.dr, radialWidth, incidence);
+    result += ringGapMoments(depth, samplePoint, p.dr, radialWidth, incidence);
   }
   return result / 8.0;
 }
@@ -341,28 +405,75 @@ vec2 physicalRingMoments(RingPoint p, vec2 dr, vec2 da, float footprint, vec3 in
 vec2 ringAngularDerivative(RingPoint p) { return vec2(ringWrap(dFdx(p.theta)), ringWrap(dFdy(p.theta))); }
 `;
 
-// Close and grazing rays cross a finite Gaussian layer. Away from the plane
-// this reduces to the usual secant optical-depth correction. Start/end tests
-// include the physical annulus instead of applying an arbitrary grazing cap.
+// Intersect the actual finite annulus in an eye-relative SI frame. Behind
+// the inner hole a ray can meet the ring again on the opposite side.
 export const RING_RAY_GLSL = /* glsl */ `
-vec2 ringCylinder(vec2 direction, float edgeFromAnchor) {
+vec2 ringCylinder(vec2 origin, vec2 direction, float edgeFromAnchor) {
   float a = dot(direction, direction);
-  if (a < 1e-20) return edgeFromAnchor >= 0.0 ? vec2(-1e24, 1e24) : vec2(1.0, 0.0);
-  float b = uPRScale.y * direction.x;
-  float c = -edgeFromAnchor * (2.0 * uPRScale.y + edgeFromAnchor);
+  float radial = physicalCoordinates(origin).dr;
+  if (a < 1e-20) return radial <= edgeFromAnchor ? vec2(-1e24, 1e24) : vec2(1.0, 0.0);
+  float b = dot(origin, direction) + uPRScale.y * direction.x;
+  float c = (radial - edgeFromAnchor) * (2.0 * uPRScale.y + radial + edgeFromAnchor);
   float d = b * b - a * c;
   if (d < 0.0) return vec2(1.0, 0.0);
   float root = sqrt(d);
   float q = -b - (b < 0.0 ? -root : root);
-  if (q == 0.0) return vec2(0.0);
+  if (q == 0.0) return vec2(-b / a);
   float t1 = q / a, t2 = c / q;
   return vec2(min(t1, t2), max(t1, t2));
 }
+
+vec4 ringRayIntervals(vec3 origin, vec3 dir, float minDistance, float maxDistance) {
+  vec2 outerLimits = ringCylinder(origin.xz, dir.xz, uPREye.x);
+  vec2 innerLimits = ringCylinder(origin.xz, dir.xz, -uPRScale.z);
+  vec2 limits = vec2(max(minDistance, outerLimits.x), min(maxDistance, outerLimits.y));
+  if (abs(dir.y) > 1e-12) {
+    vec2 d = (vec2(-uPREye.w, uPREye.w) - origin.y) / dir.y;
+    limits = vec2(max(limits.x, min(d.x, d.y)), min(limits.y, max(d.x, d.y)));
+  } else if (abs(origin.y) > uPREye.w) {
+    limits.y = -1.0;
+  }
+  if (innerLimits.x < innerLimits.y && limits.x < innerLimits.y && innerLimits.x < limits.y) {
+    return vec4(limits.x, min(limits.y, innerLimits.x), max(limits.x, innerLimits.y), limits.y);
+  }
+  return vec4(limits, 1.0, 0.0);
+}
+
 float ringErf(float x) {
   // Abramowitz and Stegun 7.1.26 (maximum absolute error 1.5e-7).
   float t = 1.0 / (1.0 + 0.3275911 * abs(x));
   return sign(x) * (1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
     - 0.284496736) * t + 0.254829592) * t * exp(-x * x));
+}
+
+float ringGaussianColumn(float centre, float slope, vec2 relative, float height) {
+  float distance = relative.y - relative.x;
+  if (abs(slope) * distance < 0.01 * height) {
+    float h = (centre + slope * (relative.x + relative.y) * 0.5) / height;
+    return distance * exp(-0.5 * h * h) / (sqrt(ringTurn) * height);
+  }
+  vec2 heights = (centre + slope * relative) / (sqrt(2.0) * height);
+  return abs(ringErf(heights.y) - ringErf(heights.x)) / (2.0 * abs(slope));
+}
+
+// Differentiate perspective projection along a vertical displacement.
+// When the peak is unresolved its share stays in the central layer.
+float ringLiftWeight(vec3 direction, float distance, float lift) {
+  mat3 toView = mat3(viewMatrix) * uPRRingToWorld;
+  vec3 ray = toView * direction;
+  vec3 up = toView[1];
+  float cosine = max(-ray.z, 1e-6);
+  vec2 slope = up.xy + ray.xy * (up.z / cosine);
+  float pixels = length(slope) * abs(lift) * uPRFocalPx / max(distance * cosine, 1e-6);
+  return smoothstep(2.0, 4.0, pixels);
+}
+
+float ringColumn(RingPoint p, float centre, float slope, vec2 relative, vec3 ray, float viewDistance) {
+  float column = ringGaussianColumn(centre, slope, relative, uPREye.z);
+  vec3 peak = ringPeak(p);
+  if (peak.y <= 0.0) return column;
+  float weight = viewDistance > 0.0 ? ringLiftWeight(ray, viewDistance, peak.x) : 1.0;
+  return mix(column, ringGaussianColumn(centre - peak.x, slope, relative, peak.z), peak.y * weight);
 }
 
 struct RingRay {
@@ -372,63 +483,92 @@ struct RingRay {
   float column;
 };
 
-RingRay ringRaySegment(vec3 dir, vec2 limits) {
-  float t = abs(dir.y) > 1e-9 ? clamp(-uPREye.y / dir.y, limits.x, limits.y) : 0.5 * (limits.x + limits.y);
-  RingPoint p;
-  vec3 h, normal;
-  float slope;
+RingRay ringRaySegment(vec3 origin, vec3 dir, vec2 limits) {
+  float low = limits.x;
+  float high = limits.y;
+  float plane = abs(dir.y) > 1e-9 ? -origin.y / dir.y : low;
+  if (high <= low) {
+    float t = clamp(plane, 0.0, uPRScale.y * 4.0);
+    return RingRay(physicalCoordinates(origin.xz + dir.xz * t), vec3(0.0, 1.0, 0.0), t, 0.0);
+  }
+  float t = clamp(plane, low, high);
   for (int i = 0; i < 3; i++) {
-    p = physicalCoordinates(dir.xz * t);
-    h = ringHeight(p);
-    normal = ringNormal(p, h);
-    slope = dot(dir, normal) / normal.y;
+    RingPoint p = physicalCoordinates(origin.xz + dir.xz * t);
+    vec3 h = ringHeight(p);
+    vec3 normal = ringNormal(p, h);
+    float slope = dot(dir, normal) / normal.y;
     if (abs(slope) < 1e-9) break;
-    t = clamp(t - (uPREye.y + dir.y * t - h.x) / slope, limits.x, limits.y);
+    t = clamp(t - (origin.y + dir.y * t - h.x) / slope, low, high);
   }
-  p = physicalCoordinates(dir.xz * t);
-  h = ringHeight(p);
-  normal = ringNormal(p, h);
-  slope = dot(dir, normal) / normal.y;
-  float distance = limits.y - limits.x, centre = uPREye.y + dir.y * t - h.x;
-  float column;
-  if (abs(slope) * distance < 0.01 * uPREye.z) {
-    column = distance * exp(-0.5 * pow(centre / uPREye.z, 2.0)) / (sqrt(ringTurn) * uPREye.z);
-  } else {
-    float a = (centre + slope * (limits.x - t)) / (sqrt(2.0) * uPREye.z);
-    float b = (centre + slope * (limits.y - t)) / (sqrt(2.0) * uPREye.z);
-    column = abs(ringErf(b) - ringErf(a)) / (2.0 * abs(slope));
-  }
-  // When looking along the plane from inside the annulus, shade the layer
-  // within the finite photon mean free path instead of the remote endpoint.
-  if (abs(slope) * distance < uPREye.z && column > 1.0) {
-    float meanFreePath = sqrt(ringTurn) * uPREye.z / max(physicalBase(0.0), 0.001);
-    t = min(t, limits.x + meanFreePath);
-    p = physicalCoordinates(dir.xz * t);
-  }
+  RingPoint p = physicalCoordinates(origin.xz + dir.xz * t);
+  vec3 h = ringHeight(p), normal = ringNormal(p, h);
+  float slope = dot(dir, normal) / normal.y;
+  float column = ringColumn(p, origin.y + dir.y * t - h.x, slope, limits - t, dir, 0.0);
   return RingRay(p, normal, t, column);
 }
 
-RingRay intersectPhysicalRing(vec3 dir, float minDistance) {
-  vec2 outerLimits = ringCylinder(dir.xz, uPREye.x);
-  vec2 innerLimits = ringCylinder(dir.xz, -uPRScale.z);
-  vec2 limits = vec2(max(minDistance, outerLimits.x), outerLimits.y);
-  if (abs(dir.y) > 1e-12) {
-    vec2 d = (vec2(-uPREye.w, uPREye.w) - uPREye.y) / dir.y;
-    limits = vec2(max(limits.x, min(d.x, d.y)), min(limits.y, max(d.x, d.y)));
-  } else if (abs(uPREye.y) > uPREye.w) {
-    limits.y = -1.0;
+// A peak projects above its footprint. Trace the full column whenever
+// the line of sight can meet a second layer in a displaced arc.
+bool crossesPeakArc(RingPoint p, vec3 ray, float span) {
+  if (uPRHasPeaks == 0) return false;
+  float reach = span * length(ray.xz);
+  for (int i = 0; i < uPRMoonCount; i++) {
+    vec4 meta = uPRMoonMeta[i];
+    if (meta.y <= 0.0) continue;
+    vec3 gap = physicalGap(p, int(meta.w));
+    float edge = gap.x + meta.z * 0.5 * gap.y;
+    float s = -meta.z * ringMoonY(p, i);
+    if (abs(p.dr - edge) <= 15000.0 + reach && s >= -reach && s <= meta.y + reach) return true;
   }
-  if (innerLimits.x < innerLimits.y && limits.x < innerLimits.y && innerLimits.x < limits.y) {
-    if (limits.x < innerLimits.x && innerLimits.x < limits.y) {
-      RingRay front = ringRaySegment(dir, vec2(limits.x, innerLimits.x));
-      if (innerLimits.y >= limits.y || front.column > 1e-5) return front;
-    }
-    limits.x = max(limits.x, innerLimits.y);
+  return false;
+}
+
+float ringVolumeOpticalDepth(vec3 origin, vec3 direction, vec2 limits,
+    vec2 radialDerivative, vec2 angularDerivative, float footprint, float viewCosine) {
+  float span = limits.y - limits.x;
+  if (span <= 0.0) return 0.0;
+  // Four Gaussian scale heights cover the local layer. Integrating a linear
+  // height profile exactly inside each step also resolves tilted thin peaks.
+  int multiplier = span < 96.0 * uPREye.z ? 1 : span < 384.0 * uPREye.z ? 2 : 4;
+  int count = min(64, multiplier * uPRVolumeSamples);
+  float stepLength = span / float(count);
+  vec2 relative = vec2(-0.5, 0.5) * stepLength;
+  float opticalDepth = 0.0;
+  for (int i = 0; i < 64; i++) {
+    if (i >= count) break;
+    float t = limits.x + (float(i) + 0.5) * stepLength;
+    vec3 offset = origin + direction * t;
+    RingPoint p = physicalCoordinates(offset.xz);
+    vec3 h = ringHeight(p), normal = ringNormal(p, h);
+    float column = ringColumn(p, offset.y - h.x, dot(direction, normal) / normal.y, relative, direction, viewCosine > 0.0 ? t : 0.0);
+    if (column < 1e-7) continue;
+    float depth = physicalDepth(p, radialDerivative, angularDerivative, footprint, i % 8);
+    for (int j = 0; j < uPRGapCount; j++) depth *= ringGapAt(p.dr, physicalGap(p, j));
+    if (viewCosine > 0.0) depth *= ringUnresolvedFraction(t, t * viewCosine);
+    opticalDepth += depth * column;
+    if (opticalDepth >= 16.0) return 16.0;
   }
-  if (limits.y > limits.x) return ringRaySegment(dir, limits);
-  // Keep the plane intercept for derivatives at silhouette pixels; the
-  // zero column marks a miss. Derivatives are taken before early return.
-  float t = max(minDistance, -uPREye.y / (abs(dir.y) < 1e-12 ? 1e-12 : dir.y));
-  return RingRay(physicalCoordinates(dir.xz * min(t, uPRScale.y * 4.0)), vec3(0.0, 1.0, 0.0), t, 0.0);
+  return opticalDepth;
+}
+
+float ringSolarTransmission(vec3 origin, vec3 ray, float maxDistance, vec2 dr, vec2 da, float footprint, int sampleIndex) {
+  vec4 intervals = ringRayIntervals(origin, ray, 0.0, maxDistance);
+  if (intervals.x >= intervals.y && intervals.z >= intervals.w) return 1.0;
+  if (abs(ray.y) < 0.01) {
+    float path = ringVolumeOpticalDepth(origin, ray, intervals.xy, dr, da, footprint, 0.0);
+    if (path < 16.0) path += ringVolumeOpticalDepth(origin, ray, intervals.zw, dr, da, footprint, 0.0);
+    return exp(-min(16.0, path));
+  }
+  float transmission = 1.0;
+  for (int i = 0; i < 2; i++) {
+    vec2 section = i == 0 ? intervals.xy : intervals.zw;
+    if (section.x >= section.y) continue;
+    RingRay hit = ringRaySegment(origin, ray, section);
+    if (hit.column <= 0.0) continue;
+    float depth = physicalDepth(hit.point, dr, da, footprint, sampleIndex);
+    transmission *= ringGapMoments(depth, hit.point, hit.point.dr, abs(dr.x) + abs(dr.y),
+      vec3(hit.column, 0.0, 1.0)).x;
+  }
+  return transmission;
 }
 `;

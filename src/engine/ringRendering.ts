@@ -1,5 +1,7 @@
 import {
   DataTexture,
+  DataUtils,
+  HalfFloatType,
   LinearFilter,
   Matrix3,
   Matrix4,
@@ -12,13 +14,17 @@ import {
   Vector4,
 } from 'three';
 import type { Camera, Texture } from 'three';
+import type { RingDebugFeatures } from '../../types/index.js';
 import type { RingPhysicalOptions, RingPhysicalParameters } from '../../types/rings.js';
 import {
   createRingPhysicalParameters,
   fract,
+  moonletRelativeCoordinates,
   orbitalAngularVelocity,
   RING_DEFAULTS,
   RINGLET_LEVELS,
+  RINGLET_ROW_WIDTH,
+  RINGLET_ROWS,
   RINGLET_WAVELENGTH,
   RING_STRUCTURE_LIMITS,
   RING_TRACK_SPACING,
@@ -30,6 +36,8 @@ import {
   wrapAngle,
 } from './ringPhysics.js';
 import { gnoise } from './PlanetHeightSampler.js';
+import { ringFeatureMask, RING_DEBUG_VIEWS } from './ringDebug.js';
+import { meanRingReflectance, prepareRingColourAnchor } from './ringMaterial.js';
 
 const vectors = (length: number) => Array.from({ length }, () => new Vector4());
 const uniform = <T>(value: T) => ({ value });
@@ -88,6 +96,9 @@ function coverageSamples(tile: RingPhysicalParameters['wakeTile']) {
 
 export class PhysicalRing {
   readonly model: RingPhysicalParameters;
+  renderModel: RingPhysicalParameters & { ringletsEnabled?: boolean };
+  debugView = 0;
+  debugFeatures: RingDebugFeatures = {};
   readonly eye = new Vector3();
   readonly basis = new Quaternion();
   private readonly axis = new Vector3(0, 1, 0);
@@ -121,9 +132,22 @@ export class PhysicalRing {
       profile: { cEdge, cassini, opacityScale: opacity, ...options.profile },
     }) as RingPhysicalParameters;
     this.model = model;
+    this.renderModel = model;
+    const ringlets = new DataTexture(
+      Uint16Array.from(model.ringletChart, DataUtils.toHalfFloat),
+      RINGLET_ROW_WIDTH,
+      RINGLET_ROWS,
+      RedFormat,
+      HalfFloatType,
+    );
+    ringlets.wrapS = RepeatWrapping;
+    ringlets.minFilter = ringlets.magFilter = LinearFilter;
+    ringlets.needsUpdate = true;
     this.wakeMap = coverageTexture(model.wakeTile);
     this.strawMap = coverageTexture(model.strawTile);
     this.uniforms = {
+      uPRDebugView: uniform(0),
+      uPRDebugFeatures: uniform(ringFeatureMask()),
       uPRScale: uniform(new Vector4(0, 0, 0, model.span)),
       uPREye: uniform(new Vector4(0, 0, model.scaleHeight, model.halfThickness)),
       uPRProfile: uniform(
@@ -144,6 +168,21 @@ export class PhysicalRing {
       uPRFocalPx: uniform(0),
       uPRNear: uniform(0),
       uPRFocus: uniform(new Vector4(0, 0, 0, 1)),
+      uPRStellarDisc: uniform(new Vector2(model.starAngularRadius, model.starDistance)),
+      uPRBendSlopeBound: uniform(model.bendSlopeBound),
+      uPRTrackStrength: uniform(model.trackStrength),
+      uPRColourCells: uniform(new Vector3()),
+      uPRColourPhase: uniform(new Vector3()),
+      uPRRegionReflectance: uniform(
+        Array.from({ length: RING_STRUCTURE_LIMITS.regions }, (_, i) =>
+          new Vector3().fromArray(
+            model.regions[i]?.materialProbabilities
+              ? meanRingReflectance(model.regions[i].materialProbabilities)
+              : [-1, -1, -1],
+          ),
+        ),
+      ),
+      uPRRingletChart: uniform(ringlets),
       uPRRingletCycles: uniform(new Float32Array(RINGLET_LEVELS)),
       uPRTrackAnchor: uniform(new Vector2()),
       uPRGapCount: uniform(model.gaps.length),
@@ -153,12 +192,30 @@ export class PhysicalRing {
       uPRMoonCount: uniform(model.moonlets.length),
       uPRStrawCount: uniform(model.strawRegions.length),
       uPRGap: uniform(Array.from({ length: RING_STRUCTURE_LIMITS.gaps }, () => new Vector3())),
+      uPRGapDynamics: uniform(
+        Array.from({ length: RING_STRUCTURE_LIMITS.gaps }, () => new Vector2()),
+      ),
       uPRRegion: uniform(vectors(RING_STRUCTURE_LIMITS.regions)),
       uPRWave: uniform(vectors(RING_STRUCTURE_LIMITS.densityWaves)),
       uPRWavePhase: uniform(vectors(RING_STRUCTURE_LIMITS.densityWaves)),
       uPRBend: uniform(vectors(RING_STRUCTURE_LIMITS.bendingWaves)),
       uPRBendPhase: uniform(vectors(RING_STRUCTURE_LIMITS.bendingWaves)),
       uPRMoon: uniform(Array.from({ length: RING_STRUCTURE_LIMITS.moonlets }, () => new Vector3())),
+      uPRMoonOrbit: uniform(vectors(RING_STRUCTURE_LIMITS.moonlets)),
+      uPRMoonInner: uniform(vectors(RING_STRUCTURE_LIMITS.moonlets)),
+      uPRMoonOuter: uniform(vectors(RING_STRUCTURE_LIMITS.moonlets)),
+      uPRMoonMeta: uniform(vectors(RING_STRUCTURE_LIMITS.moonlets)),
+      uPRMoonPeakSeed: uniform(new Uint32Array(RING_STRUCTURE_LIMITS.moonlets)),
+      uPRMoonPeakHeight: uniform(new Float32Array(RING_STRUCTURE_LIMITS.moonlets)),
+      uPREdgeModeCount: uniform(model.edgeModes.length),
+      uPREdgeMode: uniform(vectors(RING_STRUCTURE_LIMITS.edgeModes)),
+      uPREdgePhase: uniform(new Float32Array(RING_STRUCTURE_LIMITS.edgeModes)),
+      uPRHasPeaks: uniform(Number(model.hasPeaks)),
+      uPRWaveHeight: uniform(model.waveHeight),
+      uPRPeakExtent: uniform(model.peakExtent),
+      uPRStructureSamples: uniform(model.shadowSamples),
+      uPRVolumeSamples: uniform(model.shadowSamples / 2),
+      uPRStellarSamples: uniform(model.shadowSamples / 4),
       uPRStrawRegion: uniform(vectors(RING_STRUCTURE_LIMITS.strawRegions)),
       uPRBinCount: uniform(model.bins.length),
       uPRBins: uniform(vectors(32)),
@@ -200,6 +257,31 @@ export class PhysicalRing {
       this.uniforms.uPRBins.value[bin.index].set(bin.min, bin.max, bin.opticalFraction, 0);
   }
 
+  setDebug(view: keyof typeof RING_DEBUG_VIEWS, features: RingDebugFeatures) {
+    const model = this.model,
+      u = this.uniforms;
+    const mask = ringFeatureMask(features);
+    this.debugView = RING_DEBUG_VIEWS[view] ?? 0;
+    this.debugFeatures = features;
+    u.uPRDebugView.value = this.debugView;
+    u.uPRDebugFeatures.value = mask;
+    u.uPRWaveCount.value = features.densityWaves === false ? 0 : model.densityWaves.length;
+    u.uPRBendCount.value = features.bendingWaves === false ? 0 : model.bendingWaves.length;
+    u.uPRWake.value.x = features.wakes === false ? -1 : (model.wakeTile?.mean ?? -1);
+    u.uPRStraw.value.x = features.straw === false ? -1 : (model.strawTile?.mean ?? -1);
+    this.renderModel =
+      mask === ringFeatureMask()
+        ? model
+        : {
+            ...model,
+            ringletsEnabled: features.ringlets !== false,
+            densityWaves: features.densityWaves === false ? [] : model.densityWaves,
+            bendingWaves: features.bendingWaves === false ? [] : model.bendingWaves,
+            wakeTile: features.wakes === false ? null : model.wakeTile,
+            strawTile: features.straw === false ? null : model.strawTile,
+          };
+  }
+
   prepare(
     eye: Vector3,
     tilt: Quaternion,
@@ -232,6 +314,7 @@ export class PhysicalRing {
       this.worldBasis.makeRotationFromQuaternion(this.rotation),
     );
     u.uPRScale.value.set(metresPerUnit, radius, radialOffset, p.span);
+    prepareRingColourAnchor(radialOffset, u.uPRColourCells.value, u.uPRColourPhase.value);
     u.uPREye.value.x = p.outerRadius - radius;
     u.uPREye.value.y = this.eye.y;
     u.uPRTime.value.x = seconds;
@@ -257,9 +340,10 @@ export class PhysicalRing {
     u.uPRWakeChart.value.x = (chart - Math.floor(chart)) * p.wake.radialChartWidth;
     u.uPRWakeRow.value = Math.floor(chart) & 1;
     u.uPRStrawStart.value = fract(radialOffset / p.straw.tileWidth);
-    p.gaps.forEach((gap, i) =>
-      u.uPRGap.value[i].set(gap.centre - radius, gap.width, gap.opacityReduction),
-    );
+    p.gaps.forEach((gap, i) => {
+      u.uPRGap.value[i].set(gap.centre - radius, gap.width, gap.opacityReduction);
+      u.uPRGapDynamics.value[i].set(gap.moonletIndex, gap.maxEdgeShift);
+    });
     p.regions.forEach((region, i) =>
       u.uPRRegion.value[i].set(
         region.inner - radius,
@@ -278,13 +362,17 @@ export class PhysicalRing {
     );
     p.densityWaves.forEach((wave, i) => {
       const signedMode = wave.direction * wave.mode;
-      u.uPRWave.value[i].set(wave.radius - radius, signedMode, wave.direction, wave.amplitude);
-      u.uPRWavePhase.value[i].set(
-        wave.coefficient,
-        wave.dampingLength,
-        wrapAngle(signedMode * (theta - wrapAngle(wave.patternSpeed * seconds)) + wave.phase),
+      const anchor = Math.max(
         0,
+        Math.min(9 * wave.dampingLength, wave.direction * (radius - wave.radius)),
       );
+      const offset = wave.radius - radius + wave.direction * anchor;
+      const phase =
+        signedMode * (theta - wrapAngle(wave.patternSpeed * seconds)) +
+        wave.phase +
+        0.5 * wave.coefficient * anchor ** 2;
+      u.uPRWave.value[i].set(offset, signedMode, wave.direction, wave.amplitude);
+      u.uPRWavePhase.value[i].set(wave.coefficient, wave.dampingLength, wrapAngle(phase), anchor);
     });
     p.bendingWaves.forEach((wave, i) => {
       u.uPRBend.value[i].set(wave.radius - radius, wave.mode, wave.direction, wave.amplitude);
@@ -295,16 +383,50 @@ export class PhysicalRing {
         wave.dampingLength,
       );
     });
-    p.moonlets.forEach((moon, i) =>
-      u.uPRMoon.value[i].set(
-        moon.orbitRadius - radius,
-        moon.hillRadius,
-        wrapAngle(theta - moon.initialPhase - wrapAngle(moon.angularVelocity * seconds)),
-      ),
-    );
+    p.moonlets.forEach((moon, i) => {
+      const { y } = moonletRelativeCoordinates(moon.orbitRadius, theta, 0, seconds, moon);
+      u.uPRMoon.value[i].set(moon.orbitRadius - radius, moon.hillRadius, y / moon.orbitRadius);
+      u.uPRMoonOrbit.value[i].set(
+        wrapAngle(moon.angularVelocity * seconds + moon.initialPhase),
+        moon.inclinationHeight,
+        moon.angularVelocity,
+        moon.verticalAmplification,
+      );
+      const [inner, outer] = moon.edges;
+      if (inner && outer) {
+        u.uPRMoonInner.value[i].set(
+          inner.radius - radius,
+          inner.speed,
+          inner.frequency,
+          inner.amplitude,
+        );
+        u.uPRMoonOuter.value[i].set(
+          outer.radius - radius,
+          outer.speed,
+          outer.frequency,
+          outer.amplitude,
+        );
+      }
+      const peaks = moon.peaks || undefined;
+      u.uPRMoonMeta.value[i].set(
+        inner?.verticalWidth ?? 0,
+        peaks?.arcLength ?? 0,
+        peaks?.edge ?? 0,
+        moon.gapIndex,
+      );
+      u.uPRMoonPeakSeed.value[i] = peaks?.seed ?? 0;
+      u.uPRMoonPeakHeight.value[i] = peaks?.maxHeight ?? 0;
+    });
+    p.edgeModes.forEach((mode, i) => {
+      u.uPREdgeMode.value[i].set(mode.gapIndex, mode.edge, mode.mode, mode.amplitude);
+      u.uPREdgePhase.value[i] = wrapAngle(
+        mode.mode * (theta - wrapAngle(mode.patternSpeed * seconds)) + mode.phase,
+      );
+    });
   }
 
   dispose() {
+    this.uniforms.uPRRingletChart.value.dispose();
     this.wakeMap.dispose();
     this.strawMap.dispose();
   }

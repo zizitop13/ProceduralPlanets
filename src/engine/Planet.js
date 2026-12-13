@@ -252,6 +252,7 @@ export class Planet extends THREE.Object3D {
     this.ringDetail = null;
     this._physicalRing = null;
     this._physicalRingKey = null;
+    this._ringDebug = null;
     this.ringOrbitTime = 0;
     this.ringBodySpin = 0;
     /** Regional, timed weather: systems, rain, lightning (see weather.js). */
@@ -467,14 +468,26 @@ export class Planet extends THREE.Object3D {
   /** The resolved SI model reflects the current authored radii and opacity. */
   get ringPhysicalParameters() { return this._updatePhysicalRing()?.model ?? null; }
 
+  /** Show a ring diagnostic and optionally suppress individual features for comparison. */
+  setRingDebug(view = 'ring_final_composite', features = {}) {
+    this._ringDebug = { view, features: { ...features } };
+    this._physicalRing?.setDebug(view, this._ringDebug.features);
+    return this;
+  }
+
   _updatePhysicalRing() {
-    const { gasRingInner, gasRingOuter, gasRingOpacity, seed, gasRingsEnabled, mode } = this.params;
+    const { gasRingInner, gasRingOuter, gasRingOpacity, gasRingColor, seed, gasRingsEnabled, mode } = this.params;
     const detail = this.ringDetail;
     const enabled = detail && mode === 'gas' && gasRingsEnabled && gasRingInner < gasRingOuter;
-    const key = enabled ? `${gasRingInner}:${gasRingOuter}:${gasRingOpacity}:${seed}` : null;
+    const key = enabled ? `${gasRingInner}:${gasRingOuter}:${gasRingOpacity}:${seed}:${gasRingColor.join(',')}` : null;
     if (key === this._physicalRingKey && Boolean(this._physicalRing) === Boolean(enabled)) return this._physicalRing;
+    // The Studio colour remains an authored tint over the physical ice palette.
     const next = enabled ? new PhysicalRing(2 * detail.radiusMeters, detail.mu, gasRingInner, gasRingOuter,
-      gasRingOpacity, this.uniforms.uSeedOffset.value.y, detail.options) : null;
+      gasRingOpacity, this.uniforms.uSeedOffset.value.y, {
+        iceColor: gasRingColor.map(channel => 0.82 + 0.18 * new THREE.Color(channel, channel, channel).convertSRGBToLinear().r),
+        ...detail.options,
+      }) : null;
+    if (next && this._ringDebug) next.setDebug(this._ringDebug.view, this._ringDebug.features);
     const previous = this._physicalRing;
     this._physicalRing = next;
     this._physicalRingKey = key;

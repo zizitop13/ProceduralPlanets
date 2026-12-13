@@ -1,6 +1,21 @@
 import type { PlanetRingPhysicalOptions, RingPhysicalParameters } from './rings.js';
 export * from './rings.js';
 
+export type RingDebugView =
+  | 'ring_final_composite' | 'ring_tau_physical' | 'ring_tau_resolved'
+  | 'ring_tau_unresolved' | 'ring_optical_path_depth' | 'ring_transmission'
+  | 'ring_scattered_light' | 'ring_specular' | 'ring_planetshine' | 'ring_colour_zone'
+  | 'ring_shadow_on_planet' | 'planet_shadow_on_ring' | 'ring_wave_phase'
+  | 'ring_wave_wavelength' | 'ring_wave_filter_weight' | 'particle_shape_family'
+  | 'particle_material_family' | 'particle_surface_contamination' | 'particle_lod';
+export type RingDebugFeature =
+  | 'ringlets' | 'densityWaves' | 'bendingWaves' | 'straw' | 'wakes' | 'ringShadow'
+  | 'planetShadow' | 'transmission' | 'planetshine' | 'specular' | 'shape'
+  | 'contamination' | 'rotation';
+export type RingDebugFeatures = Partial<Record<RingDebugFeature, boolean>>;
+export const RING_DEBUG_VIEWS: Readonly<Record<RingDebugView, number>>;
+export const RING_DEBUG_FEATURES: Readonly<Record<RingDebugFeature, number>>;
+
 // Type declarations for procedural-planets.
 // Parameter keys live in ./params.d.ts (generated from the engine defaults).
 
@@ -244,6 +259,8 @@ export class Planet extends Object3D {
   /** Enable close gas-ring detail with a physical diameter and optional GM (m³/s²). */
   setRingDetail(diameterMeters?: number, mu?: number, options?: PlanetRingPhysicalOptions): this;
   readonly ringPhysicalParameters: RingPhysicalParameters | null;
+  /** Inspect a ring component and optionally isolate its inputs. */
+  setRingDebug(view?: RingDebugView, features?: RingDebugFeatures): this;
   /** SI simulation time and optional host axial rotation to cancel in the ring frame. */
   setRingOrbitTime(seconds: number, bodySpin?: number): this;
   /** Distance in world units to an active ring band, or Infinity. */
