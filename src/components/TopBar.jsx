@@ -65,6 +65,8 @@ export default function TopBar({
   canUndo,
   canRedo,
   onResetView,
+  freeCameraActive = false,
+  onToggleFreeCamera,
   autoRotate = false,
   onAutoRotate,
   onToggleUi,
@@ -253,6 +255,10 @@ export default function TopBar({
             <button type="button" role="menuitem" onClick={run(onExplore)}><Orbit size={14} strokeWidth={1.75} aria-hidden /> {translate("Explore infinite worlds")}</button>
             <button type="button" role="menuitem" onClick={run(onResetView)}>
               <RotateCcw size={14} strokeWidth={1.75} aria-hidden />{translate("Reset camera")}</button>
+            <button type="button" role="menuitem" disabled={!onToggleFreeCamera} onClick={run(onToggleFreeCamera)}>
+              <Camera size={14} strokeWidth={1.75} aria-hidden />
+              {translate(!onToggleFreeCamera ? 'Free camera (enable gas rings)' : freeCameraActive ? 'Exit free camera' : 'Free camera')}
+            </button>
             <button
               type="button"
               role="menuitemcheckbox"

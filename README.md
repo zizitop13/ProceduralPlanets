@@ -201,6 +201,10 @@ gallery and a playground that runs your code against the published package.
 | [Studio interop](docs/studio-interop.md) | Load studio projects and exports in code |
 | [Examples](examples/) | Runnable pages: `npm run dev`, then open `/examples/` |
 
+## Physical gas-giant rings
+
+Supply a physical diameter and orbital GM with `Planet.setRingDetail()` to render rings from orbital scale down to individual ice fragments. See the [physical ring model and interactive preview](docs/physical-rings.md).
+
 ## Working on this repository
 
 ```sh

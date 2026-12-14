@@ -6,6 +6,7 @@ import { TOON_GLSL, ATMOSPHERE_GLSL, SURFACE_GLSL } from './surfaceGLSL.js';
 import { PlanetHeightSampler } from './PlanetHeightSampler.js';
 import { STAR_OCTAVES, DEFAULT_STAR_BODY, buildStarBakeFragment } from './star.js';
 import { GAS_OCTAVES, buildGasBakeFragment, buildRingBakeFragment } from './gas.js';
+import { SMALL_BODY_SHAPE_GLSL, SMALL_BODY_SURFACE_GLSL } from './smallBodyGLSL.js';
 import { Planet } from './Planet.js';
 import { createTerrainUniforms } from './materials.js';
 
@@ -49,6 +50,8 @@ ${NOISE_FUNCTIONS_GLSL}
 ${TOON_GLSL}
 ${ATMOSPHERE_GLSL}
 ${SURFACE_GLSL}
+${SMALL_BODY_SHAPE_GLSL}
+${SMALL_BODY_SURFACE_GLSL}
 ${PLANET_PAINT_GLSL}
 ${PLANET_PAINT_ALBEDO_GLSL}
 
@@ -66,8 +69,8 @@ void main() {
   vec3 grad;
   float cLow, mtn;
   float h = heightField(dir, grad, cLow, mtn);
-  float r = uRadius + h * uHeightScale + paintHeight(dir);
-  vec3 finalGrad = grad * uHeightScale + paintGradient(dir);
+  float r = bodyBaseRadius(dir) + h * uHeightScale + paintHeight(dir);
+  vec3 finalGrad = bodyBaseGradient(dir) + grad * uHeightScale + paintGradient(dir);
   h += paintHeight(dir) / max(uHeightScale, 1e-6);
   vec3 n = normalize(dir - (finalGrad - dir * dot(finalGrad, dir)) / r);
   float slope = 1.0 - clamp(dot(n, dir), 0.0, 1.0);
@@ -77,7 +80,9 @@ void main() {
   vec3 dSlope;
   float det = surfaceDetail(wp, fp, dSlope);
   float rock, snow;
-  vec3 col = surfaceAlbedo(dir, h, slope, cLow, mtn, det, rock, snow);
+  vec3 col;
+  if (uSmallBody.x == 0.0) col = surfaceAlbedo(dir, h, slope, cLow, mtn, det, rock, snow);
+  else { col = smallBodyAlbedo(dir, det, slope); rock = 1.0; snow = 0.0; }
   col = paintedAlbedo(dir, col, rock, snow);
 
   if (uBakeLighting) {
@@ -211,7 +216,10 @@ function bakeTerrain(renderer, params, uniforms, options, onProgress) {
 
   const bakeUniforms = cloneBakeUniforms(createTerrainUniforms(uniforms, options.terrainProgram), options);
   const bakeMaterial = new THREE.ShaderMaterial({
-    defines: { OCTAVES: Math.round(options.terrainProgram?.identityParams?.octaves ?? params.octaves) },
+    defines: {
+      OCTAVES: Math.round(options.terrainProgram?.identityParams?.octaves ?? params.octaves),
+      ...(uniforms.uSmallBody.value.x ? { SMALL_BODY: 1 } : {}),
+    },
     uniforms: bakeUniforms,
     vertexShader: BAKE_VERTEX,
     fragmentShader: options.terrainProgram?.glsl
@@ -240,7 +248,7 @@ function bakeTerrain(renderer, params, uniforms, options, onProgress) {
           const fu = x / meshRes;
           const fv = y / meshRes;
           tmp.copy(origin).addScaledVector(u, fu).addScaledVector(v, fv).normalize();
-          const r = params.radius + sampler.heightAtDirection(tmp) + paint.sampleHeightOffset(tmp);
+          const r = sampler.surfaceRadius(tmp) + paint.sampleHeightOffset(tmp);
           positions[p++] = tmp.x * r;
           positions[p++] = tmp.y * r;
           positions[p++] = tmp.z * r;
@@ -275,12 +283,13 @@ function bakeTerrain(renderer, params, uniforms, options, onProgress) {
         map = bakeTexture(renderer, bakeMaterial, texRes, texRes);
       }
 
+      const metal = uniforms.uSmallBody.value.x !== 0 && params.smallBodyMaterial === 'metal';
       const material = new THREE.MeshStandardMaterial({
         name: `Planet_${face.name}`,
         color: map ? 0xffffff : 0x8a9a6a,
         map,
-        roughness: 0.9,
-        metalness: 0.03,
+        roughness: metal ? 0.55 : 0.9,
+        metalness: metal ? 0.65 : 0.03,
       });
       const mesh = new THREE.Mesh(geometry, material);
       mesh.name = `Planet_${face.name}`;
@@ -290,7 +299,7 @@ function bakeTerrain(renderer, params, uniforms, options, onProgress) {
   bakeMaterial.dispose();
   paint.dispose();
 
-  if (options.exportWater && params.waterEnabled && params.seaLevel > 0) {
+  if (uniforms.uSmallBody.value.x === 0 && options.exportWater && params.waterEnabled && params.seaLevel > 0) {
     onProgress('Adding ocean shell');
     const waterRadius = params.radius + params.seaLevel * params.heightScale;
     const water = new THREE.Mesh(
@@ -308,7 +317,7 @@ function bakeTerrain(renderer, params, uniforms, options, onProgress) {
     group.add(water);
   }
 
-  if (options.atmosphere && params.atmoEnabled && params.atmoStrength > 0) {
+  if (uniforms.uSmallBody.value.x === 0 && options.atmosphere && params.atmoEnabled && params.atmoStrength > 0) {
     group.add(atmosphereShell(params.radius + params.heightScale * params.seaLevel, params.radius * (1 + params.atmoHeight),
       params.atmoColor, Math.min(1.2, 0.9 * params.atmoStrength)));
   }
@@ -384,14 +393,14 @@ function bakeGas(renderer, params, uniforms, options, onProgress) {
 
   if (options.rings && params.gasRingsEnabled) {
     onProgress('Baking rings');
-    const W = 1024;
+    const W = 1024, H = options.physicalRing ? 128 : 1;
     const ringMat = new THREE.ShaderMaterial({
-      defines: { OCTAVES: GAS_OCTAVES },
-      uniforms: cloneBakeUniforms(uniforms, options),
+      defines: options.physicalRing ? { OCTAVES: GAS_OCTAVES, PP_PHYSICAL_RINGS: 1 } : { OCTAVES: GAS_OCTAVES },
+      uniforms: cloneBakeUniforms({ ...uniforms, ...options.physicalRing?.uniforms }, options),
       vertexShader: BAKE_VERTEX,
       fragmentShader: buildRingBakeFragment(W),
     });
-    const ringMap = bakeTexture(renderer, ringMat, W, 1);
+    const ringMap = bakeTexture(renderer, ringMat, W, H);
     ringMat.dispose();
     const inner = params.radius * params.gasRingInner;
     const outer = params.radius * params.gasRingOuter;
@@ -401,7 +410,10 @@ function bakeGas(renderer, params, uniforms, options, onProgress) {
     const uv = geometry.attributes.uv;
     for (let i = 0; i < pos.count; i++) {
       const r = Math.hypot(pos.getX(i), pos.getY(i));
-      uv.setXY(i, (r - inner) / Math.max(outer - inner, 1e-6), 0.5);
+      // RingGeometry duplicates its longitude seam. RotateX below maps
+      // increasing geometry angle to decreasing physical longitude.
+      const theta = options.physicalRing ? 1 - (i % 257) / 256 : 0.5;
+      uv.setXY(i, (r - inner) / Math.max(outer - inner, 1e-6), theta);
     }
     geometry.rotateX(-Math.PI / 2);   // ring plane = the equator (XZ)
     const ring = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
@@ -520,6 +532,8 @@ export async function bakePlanet(renderer, options = {}) {
     planet = Planet.fromJSON(source.serialize(), { starShader: source.starShaderBody });
     planet.time = source.time;
     planet.cloudTime = source.cloudTime;
+    planet.ringOrbitTime = source.ringOrbitTime;
+    if (source.ringDetail) planet.setRingDetail(2 * source.ringDetail.radiusMeters, source.ringDetail.mu, source.ringDetail.options);
   } else {
     const planetOptions = {};
     for (const [k, v] of Object.entries(options)) if (!BAKE_OPTION_KEYS.has(k)) planetOptions[k] = v;
@@ -529,7 +543,15 @@ export async function bakePlanet(renderer, options = {}) {
     // the gas bake reads the jet table
     planet._prepareFrame();
     planet._bakeFrame(renderer);
+    const physicalRing = planet._updatePhysicalRing();
+    if (physicalRing && options.rings !== false) {
+      const scale = planet.ringDetail.radiusMeters / planet.params.radius;
+      const mid = 0.5 * (physicalRing.model.innerRadius + physicalRing.model.outerRadius) / scale;
+      physicalRing.prepare(new THREE.Vector3(mid, 0, 0), new THREE.Quaternion(), new THREE.PerspectiveCamera(),
+        scale, planet.ringOrbitTime, 0, 0);
+    }
     const group = await bakeGroup(renderer, planet.params, planet.uniforms, {
+      physicalRing,
       meshRes: options.meshResolution ?? 128,
       texRes: options.textureSize ?? 1024,
       bakeLighting: !!options.bakeLighting,

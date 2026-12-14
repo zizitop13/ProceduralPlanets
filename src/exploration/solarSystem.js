@@ -4,6 +4,8 @@ import { AU, hashSeed, position, translate } from './world.js';
 // approximation policy are listed in docs/solar-system.md). Frozen J2000
 // Kepler ellipses for planets, circular mean-distance illustrations for moons.
 // No textures or second renderer: every body is a package Planet preset.
+export const SATURN_MEAN_RADIUS_KM = 58_232;
+
 export const SOLAR_PLANETS = [
   // name, radius, a (AU), e, inclination, L, perihelion longitude, node, preset
   ['Mercury', 2439.4, .38709927, .20563593, 7.00497902, 252.2503235, 77.45779628, 48.33076593, 'moon'],
@@ -11,7 +13,7 @@ export const SOLAR_PLANETS = [
   ['Earth', 6371.0084, 1.00000261, .01671123, -.00001531, 100.46457166, 102.93768193, 0, 'terran'],
   ['Mars', 3389.5, 1.52371034, .09339410, 1.84969142, -4.55343205, -23.94362959, 49.55953891, 'mars'],
   ['Jupiter', 69911, 5.202887, .04838624, 1.30439695, 34.39644051, 14.72847983, 100.47390909, 'gasGiant'],
-  ['Saturn', 58232, 9.53667594, .05386179, 2.48599187, 49.95424423, 92.59887831, 113.66242448, 'ringed'],
+  ['Saturn', SATURN_MEAN_RADIUS_KM, 9.53667594, .05386179, 2.48599187, 49.95424423, 92.59887831, 113.66242448, 'ringed'],
   ['Uranus', 25362, 19.18916464, .04725744, .77263783, 313.23810451, 170.9542763, 74.01692503, 'iceGiant'],
   ['Neptune', 24622, 30.06992276, .00859048, 1.77004347, -55.12002969, 44.96476227, 131.78422574, 'iceGiant'],
   // Pluto uses the NASA J2000 mean elements.

@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gas-giant ring preview</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #080b10;
+        color: #edf2ff;
+        font:
+          14px system-ui,
+          sans-serif;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+      nav {
+        position: absolute;
+        top: 16px;
+        left: 16px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      button,
+      select,
+      summary {
+        color: inherit;
+        background: #171f2d;
+        border: 1px solid #465269;
+        border-radius: 6px;
+        padding: 8px 11px;
+        cursor: pointer;
+      }
+      button[aria-pressed='true'] {
+        background: #283d61;
+        border-color: #9ab4eb;
+      }
+      details {
+        position: relative;
+      }
+      .ring-diagnostics {
+        position: absolute;
+        top: 100%;
+        margin-top: 6px;
+        background: #101725;
+        border: 1px solid #465269;
+        border-radius: 6px;
+        padding: 10px;
+        min-width: max-content;
+      }
+      .ring-diagnostics label {
+        display: block;
+        margin-bottom: 5px;
+      }
+      input[type='number'] {
+        width: 7em;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas aria-label="A gas giant and its rings"></canvas>
+    <nav aria-label="Camera views">
+      <button data-view="orbit">Planet orbit</button>
+      <button data-view="waves">Density waves</button>
+      <button data-view="particles">Ring particles</button>
+      <button data-view="ice">Ice fragments</button>
+      <button data-view="moonlet">Moonlet waves</button>
+      <button data-view="peaks">Dense edge peaks</button>
+      <details>
+        <summary>Ring diagnostics</summary>
+        <div class="ring-diagnostics">
+          <label for="ring-diagnostic">Display</label>
+          <select id="ring-diagnostic"></select>
+          <fieldset id="ring-features">
+            <legend>Features</legend>
+          </fieldset>
+          <label for="stellar-elevation">Stellar elevation (°)</label>
+          <input id="stellar-elevation" type="number" min="-90" max="90" step="any" />
+          <label for="ring-time">Simulation time (s)</label>
+          <input id="ring-time" type="number" min="0" step="any" value="0" />
+        </div>
+      </details>
+    </nav>
+    <script type="module">
+      import * as THREE from 'three';
+      import {
+        Planet,
+        PlanetRenderer,
+        ringSurface,
+        verticalPeakField,
+        RING_DEBUG_FEATURES,
+        RING_DEBUG_VIEWS,
+        RING_OPTICAL_DEPTH,
+        RING_DENSITY_WAVE_DEFAULTS,
+        resonanceRadius,
+      } from 'procedural-planets';
+      import { disturbances, daphnisRadius, denseEdge } from './ring-disturbances.js';
+      import { SATURN_MEAN_RADIUS_KM } from '../src/exploration/solarSystem.js';
+
+      const radiusMetres = SATURN_MEAN_RADIUS_KM * 1000;
+      const units = 2000 / radiusMetres;
+      // Synthetic circular orbits for the resonance and propeller examples.
+      const innerPerturber = 2.3 * radiusMetres;
+      const outerPerturber = 2.6 * radiusMetres;
+      const embeddedMoonlet = 1.96 * radiusMetres;
+      const wave2 = resonanceRadius(innerPerturber, 4),
+        wave3 = resonanceRadius(innerPerturber, 6);
+      const renderer = new THREE.WebGLRenderer({
+        canvas: document.querySelector('canvas'),
+        antialias: true,
+      });
+      const camera = new THREE.PerspectiveCamera();
+      const scene = new THREE.Scene();
+      const planets = new PlanetRenderer(renderer, { background: 'stars', impostors: false });
+      const planet = new Planet({
+        preset: 'ringed',
+        radius: 2000,
+        seed: 42055,
+        lightSource: new THREE.Vector3(0.92, 0.48, 0.62),
+        gasTilt: 0,
+        gasRingInner: 1.2,
+        gasRingOuter: 2.2,
+        gasRingOpacity: 1,
+      });
+      const standard = {
+        profile: { referenceMix: 1 },
+        trackStrength: 0.65,
+        densityWaves: RING_DENSITY_WAVE_DEFAULTS.map((wave, i) => ({
+          ...wave,
+          moonOrbitRadius: i === 0 ? outerPerturber : innerPerturber,
+        })),
+        bendingWaves: [{ radius: wave2 + 160_000 }],
+        moonlets: [{ orbitRadius: embeddedMoonlet, initialPhase: 3.6 }],
+        regions: [
+          {
+            inner: wave2 + 5_000,
+            outer: wave2 + 145_000,
+            edge: 12_000,
+            opticalDepth: RING_OPTICAL_DEPTH.a,
+          },
+          {
+            inner: wave3 + 5_000,
+            outer: wave3 + 75_000,
+            edge: 7_000,
+            opticalDepth: RING_OPTICAL_DEPTH.c,
+          },
+        ],
+      };
+      const fixtures = { standard, ...disturbances };
+      planet.setRingDetail(2 * radiusMetres, undefined, standard);
+      scene.add(planet);
+
+      const views = {
+        orbit: () => {
+          camera.position.set(3900, 3300, 9400);
+          camera.lookAt(0, 0, 0);
+        },
+        waves: () => localView(wave2 + 68000, 29_000, 16_000, 1.08, 7000),
+        particles: () => localView(wave2 + 75000, 220, 100, 1.08, 15),
+        ice: () => localView(wave2 + 75000, 9, 29, 1.08, 7),
+        moonlet: () => localView(daphnisRadius - 21_600, 8000, 38_000, 0.0002, 600),
+        peaks: () => localView(denseEdge + 39_000, 9500, 29_000, 0.03732, 6950),
+      };
+      function localView(radius, height, lookAhead, theta, radialOffset) {
+        const x = Math.cos(theta),
+          z = Math.sin(theta);
+        const model = planet.ringPhysicalParameters;
+        const local = (r, y, tangent) => {
+          const angle = theta + Math.atan2(tangent, r);
+          const localRadius = Math.hypot(r, tangent);
+          const surface = ringSurface(localRadius, angle, planet.ringOrbitTime, model);
+          const peak = verticalPeakField(localRadius, angle, planet.ringOrbitTime, model);
+          const centre = surface.height + (tangent === 0 ? 0 : peak.peakHeight);
+          return new THREE.Vector3(
+            (r * x - tangent * z) * units,
+            (y + centre) * units,
+            (r * z + tangent * x) * units,
+          ).applyQuaternion(planet.gasGroup.quaternion);
+        };
+        camera.position.copy(local(radius, height, 0));
+        camera.lookAt(local(radius + radialOffset, 0, lookAhead));
+      }
+      let view = views.orbit,
+        pending = true,
+        fixture = 'standard';
+      const elevation = document.querySelector('#stellar-elevation');
+      const setElevation = (degrees) => {
+        const azimuth = fixture === 'standard' ? Math.atan2(0.62, 0.92) : -1.32;
+        if (!Number.isFinite(degrees)) return;
+        const angle = THREE.MathUtils.degToRad(degrees);
+        planet.lightSource.set(
+          Math.cos(azimuth) * Math.cos(angle),
+          Math.sin(angle),
+          Math.sin(azimuth) * Math.cos(angle),
+        );
+        elevation.value = degrees;
+        pending = true;
+      };
+      const useView = (name) => {
+        const nextFixture = name in fixtures ? name : 'standard';
+        if (nextFixture !== fixture) {
+          fixture = nextFixture;
+          planet.set('gasRingOuter', fixture === 'moonlet' ? 2.4 : 2.2);
+          planet.setRingDetail(2 * radiusMetres, undefined, fixtures[fixture]);
+          setElevation(fixture === 'standard' ? 23.4 : 0.5);
+        }
+        view = views[name];
+        view();
+        camera.near = name === 'orbit' ? 1 : 0.05 * units;
+        camera.far = 25000;
+        camera.updateProjectionMatrix();
+        for (const button of document.querySelectorAll('[data-view]'))
+          button.setAttribute('aria-pressed', String(button.dataset.view === name));
+        pending = true;
+      };
+      function resize() {
+        renderer.setSize(innerWidth, innerHeight, false);
+        camera.aspect = innerWidth / innerHeight;
+        camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(Math.PI / 6) / camera.aspect));
+        camera.updateProjectionMatrix();
+        pending = true;
+      }
+      const diagnostic = document.querySelector('#ring-diagnostic');
+      const features = document.querySelector('#ring-features');
+      const featureLabels = {
+        ringlets: 'Radial ringlets',
+        densityWaves: 'Density waves',
+        bendingWaves: 'Bending waves',
+        straw: 'Straw structures',
+        wakes: 'Self-gravity wakes',
+        ringShadow: 'Ring shadows on planet',
+        planetShadow: 'Planet shadow on ring',
+        transmission: 'Background transmission',
+        planetshine: 'Planetshine',
+        specular: 'Specular highlights',
+        shape: 'Particle deformation',
+        contamination: 'Surface contamination',
+        rotation: 'Particle rotation',
+      };
+      for (const mode of Object.keys(RING_DEBUG_VIEWS))
+        diagnostic.add(new Option(mode.replaceAll('_', ' '), mode));
+      for (const feature of Object.keys(RING_DEBUG_FEATURES)) {
+        const label = document.createElement('label');
+        const checkbox = Object.assign(document.createElement('input'), {
+          type: 'checkbox',
+          name: feature,
+          checked: true,
+        });
+        label.append(checkbox, featureLabels[feature]);
+        features.append(label);
+      }
+      function refreshDebug() {
+        const settings = Object.fromEntries(
+          [...features.querySelectorAll('input')].map(({ name, checked }) => [name, checked]),
+        );
+        planet.setRingDebug(diagnostic.value, settings);
+        pending = true;
+      }
+      diagnostic.addEventListener('change', refreshDebug);
+      features.addEventListener('change', refreshDebug);
+      elevation.value = THREE.MathUtils.radToDeg(Math.atan2(0.48, Math.hypot(0.92, 0.62))).toFixed(
+        2,
+      );
+      elevation.addEventListener('change', () => setElevation(elevation.valueAsNumber));
+      document.querySelector('#ring-time').addEventListener('change', ({ target }) => {
+        if (!Number.isFinite(target.valueAsNumber)) return;
+        planet.setRingOrbitTime(Math.max(0, target.valueAsNumber));
+        view();
+        pending = true;
+      });
+      for (const button of document.querySelectorAll('[data-view]'))
+        button.addEventListener('click', () => useView(button.dataset.view));
+      addEventListener('resize', resize);
+      resize();
+      useView('orbit');
+      renderer.setAnimationLoop(() => {
+        if (!pending) return;
+        planets.render(scene, camera, { delta: 0 });
+        pending = planets.info.pending > 0;
+      });
+    </script>
+  </body>
+</html>

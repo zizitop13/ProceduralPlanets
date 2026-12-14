@@ -1,3 +1,4 @@
+import { SMALL_BODY_SHAPES, SMALL_BODY_MATERIALS, smallBodyBounds } from './smallBodyShape.js';
 import { pickPlanetRay } from '../paint/PlanetPaintPicker.js';
 import { PlanetPaintLayerManager } from '../paint/PlanetPaintLayerManager.js';
 import * as THREE from 'three';
@@ -12,10 +13,12 @@ import { ProgramWarmer } from './ProgramWarmer.js';
 import {
   DEFAULT_STAR_BODY, createStarSurfaceMaterial, validateStarShaderBody,
 } from './star.js';
-import { createGasSurfaceMaterial, createRingMaterial, createRingGeometry, GasJetTable } from './gas.js';
+import { createGasSurfaceMaterial, createRingMaterial, createRingGeometry, GasJetTable, GAS_TILT_AZIMUTH } from './gas.js';
 import { PlanetWorld } from './PlanetWorld.js';
 import { PlanetHeightSampler } from './PlanetHeightSampler.js';
 import { PlanetWeather, normalizeWeatherSystems } from './weather.js';
+import { ringDistance } from './ringField.js';
+import { PhysicalRing } from './ringRendering.ts';
 
 // ============================================================================
 // Planet — one procedural body (terrestrial planet, gas giant or star) as a
@@ -126,6 +129,14 @@ export function normalizeParam(key, value) {
     const mode = PLANET_TYPES[value] ?? (['planet', 'gas', 'star'].includes(value) ? value : null);
     return mode ? { ok: true, value: mode } : { ok: false, reason: 'invalid' };
   }
+  if (key === 'smallBodyShape' || key === 'smallBodyMaterial') {
+    const choices = key === 'smallBodyShape' ? SMALL_BODY_SHAPES : SMALL_BODY_MATERIALS;
+    return choices.includes(value) ? { ok: true, value } : { ok: false, reason: 'invalid' };
+  }
+  if (key === 'smallBodyHeightRatio' || key === 'smallBodyWidthRatio' || key === 'smallBodyIrregularity') {
+    const min = key === 'smallBodyIrregularity' ? 0 : 0.25;
+    return Number.isFinite(value) && value >= min && value <= 1 ? { ok: true, value } : { ok: false, reason: 'invalid' };
+  }
   if (key === 'seed') {
     const n = Number(value);
     return Number.isFinite(n) ? { ok: true, value: n >>> 0 } : { ok: false, reason: 'invalid' };
@@ -178,7 +189,7 @@ function acceptParams(patch, where) {
   return params;
 }
 
-const OPTION_KEYS = new Set(['type', 'preset', 'params', 'lightSource', 'starShader', 'name', 'terrain', 'paint']);
+const OPTION_KEYS = new Set(['type', 'preset', 'params', 'lightSource', 'starShader', 'name', 'terrain', 'paint', 'ringPhysical']);
 
 /**
  * Resolve Planet constructor options into a full parameter object:
@@ -205,7 +216,13 @@ export function resolvePlanetParams(options = {}) {
   if (!mode) mode = explicit.mode != null ? normalizeParam('mode', explicit.mode).value ?? 'planet' : 'planet';
 
   const accepted = acceptParams(explicit, 'Planet');
-  return { ...DEFAULT_PARAMS, ...patch, ...accepted, mode };
+  const params = { ...DEFAULT_PARAMS, ...patch, ...accepted, mode };
+  // Scale the preset's relief with its nominal radius. An authored heightScale
+  // (including one loaded from a project) is always expressed in local units.
+  if (mode === 'planet' && params.smallBodyShape !== 'sphere' && 'radius' in accepted && !('heightScale' in accepted)) {
+    params.heightScale *= params.radius / (patch.radius ?? DEFAULT_PARAMS.radius);
+  }
+  return params;
 }
 
 // ============================================================================
@@ -232,6 +249,12 @@ export class Planet extends THREE.Object3D {
     this.lightSource = options.lightSource ?? null;
 
     this.cloudTime = 0;     // integrated cloud clock (cloudSpeed-scaled)
+    this.ringDetail = null;
+    this._physicalRing = null;
+    this._physicalRingKey = null;
+    this._ringDebug = null;
+    this.ringOrbitTime = 0;
+    this.ringBodySpin = 0;
     /** Regional, timed weather: systems, rain, lightning (see weather.js). */
     this.weather = new PlanetWeather(this);
     this.weather._setDeclared(this.params.weatherSystems);
@@ -271,6 +294,7 @@ export class Planet extends THREE.Object3D {
     }
     this._buildStar(options.starShader);
     this._buildGas();
+    if (options.ringPhysical) this.setRingDetail(options.ringPhysical.diameterMeters, options.ringPhysical.mu, options.ringPhysical);
 
     this._applySunDir();
     this._syncAtmosphere();
@@ -282,6 +306,8 @@ export class Planet extends THREE.Object3D {
 
   /** 'terrestrial' | 'gas' | 'star' */
   get planetType() { return MODE_TO_TYPE[this.params.mode]; }
+
+  get isSmallBody() { return this.params.mode === 'planet' && this.params.smallBodyShape !== 'sphere'; }
 
   /** Detached canonical generation data; the editor draft never enters the runtime. */
   get terrain() { return JSON.parse(JSON.stringify(this._terrain)); }
@@ -388,7 +414,7 @@ export class Planet extends THREE.Object3D {
     const H = top - ground;
     const HR = H * 0.11;
     const HM = HR / 5;   // exactly 1/5: the composite's view ray uses dMie = dRayleigh^5
-    const s = gas ? p.gasAtmoStrength : p.atmoEnabled ? p.atmoStrength : 0;
+    const s = gas ? p.gasAtmoStrength : !this.isSmallBody && p.atmoEnabled ? p.atmoStrength : 0;
     const haze = gas ? p.gasAtmoHaze : p.atmoHaze;
 
     // Rayleigh colour from the tint: squared so the default blue tint lands on
@@ -428,10 +454,94 @@ export class Planet extends THREE.Object3D {
   }
 
   // -------------------------------------------------------------------- gas
+  /** Enable SI optical and particle rendering at the scale supplied by the host. */
+  setRingDetail(diameterMeters, mu = 0, options = {}) {
+    this.ringDetail = Number.isFinite(diameterMeters) && diameterMeters > 0
+      ? { radiusMeters: diameterMeters / 2, mu: Number.isFinite(mu) ? Math.max(0, mu) : 0,
+        options: structuredClone(options) }
+      : null;
+    this._physicalRingKey = null;
+    if (!this.ringDetail) this._updatePhysicalRing();
+    return this;
+  }
+
+  /** The resolved SI model reflects the current authored radii and opacity. */
+  get ringPhysicalParameters() { return this._updatePhysicalRing()?.model ?? null; }
+
+  /** Show a ring diagnostic and optionally suppress individual features for comparison. */
+  setRingDebug(view = 'ring_final_composite', features = {}) {
+    this._ringDebug = { view, features: { ...features } };
+    this._physicalRing?.setDebug(view, this._ringDebug.features);
+    return this;
+  }
+
+  _updatePhysicalRing() {
+    const { gasRingInner, gasRingOuter, gasRingOpacity, gasRingColor, seed, gasRingsEnabled, mode } = this.params;
+    const detail = this.ringDetail;
+    const enabled = detail && mode === 'gas' && gasRingsEnabled && gasRingInner < gasRingOuter;
+    const key = enabled ? `${gasRingInner}:${gasRingOuter}:${gasRingOpacity}:${seed}:${gasRingColor.join(',')}` : null;
+    if (key === this._physicalRingKey && Boolean(this._physicalRing) === Boolean(enabled)) return this._physicalRing;
+    // The Studio colour remains an authored tint over the physical ice palette.
+    const next = enabled ? new PhysicalRing(2 * detail.radiusMeters, detail.mu, gasRingInner, gasRingOuter,
+      gasRingOpacity, this.uniforms.uSeedOffset.value.y, {
+        iceColor: gasRingColor.map(channel => 0.82 + 0.18 * new THREE.Color(channel, channel, channel).convertSRGBToLinear().r),
+        ...detail.options,
+      }) : null;
+    if (next && this._ringDebug) next.setDebug(this._ringDebug.view, this._ringDebug.features);
+    const previous = this._physicalRing;
+    this._physicalRing = next;
+    this._physicalRingKey = key;
+    for (const material of [this.gasMat, this.ringMat]) {
+      if (next) {
+        material.defines.PP_PHYSICAL_RINGS = 1;
+        Object.assign(material.uniforms, next.uniforms);
+      } else {
+        delete material.defines.PP_PHYSICAL_RINGS;
+        for (const uniform of Object.keys(previous?.uniforms ?? {})) delete material.uniforms[uniform];
+      }
+      if (Boolean(previous) !== Boolean(next)) material.needsUpdate = true;
+    }
+    if (Boolean(previous) !== Boolean(next)) {
+      this.ringMesh.geometry.dispose();
+      this.ringMesh.geometry = createRingGeometry(Boolean(next));
+    }
+    previous?.dispose();
+    return next;
+  }
+
+  /** Set SI simulation time and the host's visual axial rotation, in radians. */
+  setRingOrbitTime(seconds, bodySpin = 0) {
+    this.ringOrbitTime = seconds;
+    this.ringBodySpin = bodySpin;
+    return this;
+  }
+
+  _ringDistanceLocal(eye) {
+    const { mode, radius, gasRingsEnabled, gasRingInner, gasRingOuter } = this.params;
+    if (mode !== 'gas' || !gasRingsEnabled) return Infinity;
+    const { _ringEye, _ringInverseTilt } = this;
+    _ringInverseTilt.copy(this.gasGroup.quaternion).invert();
+    return ringDistance(_ringEye.copy(eye).applyQuaternion(_ringInverseTilt),
+      radius * gasRingInner, radius * gasRingOuter);
+  }
+
+  /** World-space distance to the finite ring band, for host camera controls. */
+  ringDistanceTo(position) {
+    if (!this.params.gasRingsEnabled || this.params.mode !== 'gas') return Infinity;
+    this.updateWorldMatrix(true, false);
+    this._ringInverse.copy(this.matrixWorld).invert();
+    this._ringLocalEye.copy(position).applyMatrix4(this._ringInverse);
+    return this._ringDistanceLocal(this._ringLocalEye) * this.matrixWorld.getMaxScaleOnAxis();
+  }
+
   // Planet sphere + ring disc share a group tilted by the axial tilt; the
   // shaders read the planet-local direction for the bands and uGasAxis for
   // the ring plane.
   _buildGas() {
+    this._ringEye = new THREE.Vector3();
+    this._ringLocalEye = new THREE.Vector3();
+    this._ringInverseTilt = new THREE.Quaternion();
+    this._ringInverse = new THREE.Matrix4();
     this.gasGroup = new THREE.Group();
     this.gasJets = new GasJetTable(this.uniforms);
     this.gasMat = createGasSurfaceMaterial(this.uniforms);
@@ -453,7 +563,7 @@ export class Planet extends THREE.Object3D {
   _syncGasTilt() {
     // tilt the spin axis toward the default camera's side so rings open up
     this.gasGroup.rotation.set(0, 0, 0);
-    this.gasGroup.rotateY(THREE.MathUtils.degToRad(45));
+    this.gasGroup.rotateY(GAS_TILT_AZIMUTH);
     this.gasGroup.rotateX(THREE.MathUtils.degToRad(this.params.gasTilt));
     this.gasGroup.updateMatrixWorld(true);
     this.uniforms.uGasAxis.value.set(0, 1, 0).applyQuaternion(this.gasGroup.quaternion).normalize();
@@ -516,7 +626,7 @@ export class Planet extends THREE.Object3D {
     // terrain/water sample the cloud field for cast shadows — kill them too
     // when the cloud layer is off
     this.uniforms.uCloudShadowStr.value =
-      this.params.cloudsEnabled ? this.params.cloudShadowStrength : 0;
+      !this.isSmallBody && this.params.cloudsEnabled ? this.params.cloudShadowStrength : 0;
   }
 
   _applySunDir() {
@@ -562,6 +672,8 @@ export class Planet extends THREE.Object3D {
 
   /** Low-level single-key setter (no validation) — used by the studio UI. */
   setParam(key, value) {
+    // Studio project files also use this setter directly.
+    if (key.startsWith('smallBody') && !normalizeParam(key, value).ok) return;
     this._version++;   // anything cached from the params (impostors) is stale
     if (REBUILD_KEYS.has(key)) {
       // a rebuild drops every chunk: only when the structure really changes
@@ -593,6 +705,21 @@ export class Planet extends THREE.Object3D {
         }
         return;
       }
+      case 'smallBodyShape':
+        this.uniforms.uSmallBody.value.x = SMALL_BODY_SHAPES.indexOf(value);
+        for (const material of this.world.templateMaterials) {
+          if (!!material.defines.SMALL_BODY === (value !== 'sphere')) continue;
+          if (value === 'sphere') delete material.defines.SMALL_BODY;
+          else material.defines.SMALL_BODY = 1;
+          material.needsUpdate = true;
+        }
+        this._syncAtmosphere();
+        this._syncShellVisibility();
+        return;
+      case 'smallBodyHeightRatio': this.uniforms.uSmallBody.value.y = value; return;
+      case 'smallBodyWidthRatio': this.uniforms.uSmallBody.value.z = value; return;
+      case 'smallBodyIrregularity': this.uniforms.uSmallBody.value.w = value; return;
+      case 'smallBodyMaterial': this.uniforms.uSmallBodyMaterial.value = SMALL_BODY_MATERIALS.indexOf(value); return;
       case 'cloudResolution':
         return;   // applied per frame (PlanetPasses.setCloudResolution)
       case 'weatherSystems':
@@ -735,6 +862,7 @@ export class Planet extends THREE.Object3D {
       return Math.max(disc, R * (p.starCoronaEnabled ? 2 + 2 * p.starCoronaSize : 1.3));
     }
     const u = this.uniforms;
+    if (this.isSmallBody) return this.surfaceRadius * 1.001;
     return Math.max(R + p.heightScale + this.paintLayers.maxHeight, u.uCloudTop.value, u.uAtmoTop.value) * 1.001;
   }
 
@@ -742,6 +870,9 @@ export class Planet extends THREE.Object3D {
   get surfaceRadius() {
     const p = this.params;
     if (p.mode !== 'planet') return p.radius;
+    if (this.isSmallBody) {
+      return smallBodyBounds(p.radius, this.uniforms.uSmallBody.value).outer + Math.max(0, p.heightScale) + this.paintLayers.maxHeight;
+    }
     return p.radius + (p.waterEnabled ? Math.max(p.seaLevel, 0) : 0) * p.heightScale;
   }
 
@@ -754,13 +885,14 @@ export class Planet extends THREE.Object3D {
     if (p.mode !== 'planet') return p.radius;
     this._sampler ??= this._createHeightSampler();
     const d = _v1.copy(direction).normalize();
-    return p.radius + this._sampler.heightAtDirection(d) + this.paintLayers.sampleHeightOffset(d);
+    return this._sampler.surfaceRadius(d) + this.paintLayers.sampleHeightOffset(d);
   }
 
   /** Base elevation in local units, before the separate paint layer. */
   getBaseElevation(direction) {
     this._sampler ??= this._createHeightSampler();
-    return this._sampler.heightAtDirection(_v1.copy(direction).normalize());
+    const d = _v1.copy(direction).normalize();
+    return this.isSmallBody ? this._sampler.surfaceRadius(d) - this.params.radius : this._sampler.heightAtDirection(d);
   }
 
   /** Restore runtime layers without changing generation settings or editor state. */
@@ -774,18 +906,18 @@ export class Planet extends THREE.Object3D {
   getSurfacePoint(direction, target = new THREE.Vector3()) {
     const p = this.params;
     let r = this.getSurfaceRadius(direction);
-    if (p.mode === 'planet' && p.waterEnabled) r = Math.max(r, this.uniforms.uSeaRadius.value);
+    if (p.mode === 'planet' && !this.isSmallBody && p.waterEnabled) r = Math.max(r, this.uniforms.uSeaRadius.value);
     target.copy(direction).normalize().multiplyScalar(r);
     return this.localToWorld(target);
   }
 
   /** Ray-sphere picking against surfaceRadius (THREE.Raycaster support). */
   raycast(raycaster, intersects) {
-    if (this.params.mode === 'planet' && !this.paintLayers.isEmpty()) {
+    if (this.params.mode === 'planet' && (this.isSmallBody || !this.paintLayers.isEmpty())) {
       const hit = pickPlanetRay(this, raycaster.ray);
       if (hit && hit.distance >= raycaster.near && hit.distance <= raycaster.far) {
         intersects.push({ distance: hit.distance, point: hit.worldPosition,
-          normal: hit.normal.clone().transformDirection(this.matrixWorld), object: this });
+          normal: hit.normal.applyNormalMatrix(_normalMatrix.getNormalMatrix(this.matrixWorld)), object: this });
       }
       return;
     }
@@ -808,6 +940,7 @@ export class Planet extends THREE.Object3D {
   /** Advance the planet's clocks (seconds). PlanetRenderer calls this. */
   update(delta) {
     this.uniforms.uTime.value += delta;
+    this.ringOrbitTime += delta;
     this.cloudTime += delta * this.params.cloudSpeed;
     this.weather._advance(delta);
     if (this._tweens.size) this._advanceTransitions();
@@ -889,6 +1022,10 @@ export class Planet extends THREE.Object3D {
     const R = p.radius;
     if (p.mode === 'planet') {
       const relief = p.heightScale + this.paintLayers.maxHeight;
+      if (this.isSmallBody) {
+        const bound = this.boundingRadius;
+        return [Math.max(R * 1e-6, (dist - bound) * 0.8), dist + bound * 1.01];
+      }
       const alt = dist - (R + relief);
       return [Math.max(0.05, alt * 0.8), dist + R + relief + 10];
     }
@@ -954,8 +1091,8 @@ export class Planet extends THREE.Object3D {
     return {
       mode: p.mode,
       bloom: p.mode === 'star' ? p.starBloom : 0,
-      water: !!p.waterEnabled,
-      clouds: !!p.cloudsEnabled,
+      water: !this.isSmallBody && !!p.waterEnabled,
+      clouds: !this.isSmallBody && !!p.cloudsEnabled,
       cloudSteps: p.cloudQuality,
       weatherTime: ct * 0.0035,
     };
@@ -1021,6 +1158,7 @@ export class Planet extends THREE.Object3D {
     this.world.dispose();
     this.paintLayers.dispose();
     this.ringMesh.geometry.dispose();
+    this._physicalRing?.dispose();
     this.gasMesh.geometry.dispose();
     this.starMesh.geometry.dispose();
     for (const m of [this.gasMat, this.ringMat, this.starSurfaceMat]) m?.dispose();
@@ -1035,6 +1173,7 @@ const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _v3 = new THREE.Vector3();
 const _m = new THREE.Matrix4();
+const _normalMatrix = new THREE.Matrix3();
 const _inv = new THREE.Matrix4();
 const _q = new THREE.Quaternion();
 const _ray = new THREE.Ray();

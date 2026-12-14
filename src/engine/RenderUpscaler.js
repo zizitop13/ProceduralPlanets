@@ -88,9 +88,13 @@ export class RenderUpscaler {
     this.camera = new THREE.Camera();
   }
 
-  setSize(width, height, scale) {
+  setSize(width, height, scale, depth = false) {
     const w = Math.max(1, Math.floor(width * scale));
     const h = Math.max(1, Math.floor(height * scale));
+    if (depth && !this.target.depthBuffer) {
+      this.target.dispose();
+      this.target.depthBuffer = true;
+    }
     if (this.target.width !== w || this.target.height !== h) this.target.setSize(w, h);
     this.material.uniforms.uSourceSize.value.set(w, h);
   }

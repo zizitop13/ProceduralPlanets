@@ -1,3 +1,21 @@
+import type { PlanetRingPhysicalOptions, RingPhysicalParameters } from './rings.js';
+export * from './rings.js';
+
+export type RingDebugView =
+  | 'ring_final_composite' | 'ring_tau_physical' | 'ring_tau_resolved'
+  | 'ring_tau_unresolved' | 'ring_optical_path_depth' | 'ring_transmission'
+  | 'ring_scattered_light' | 'ring_specular' | 'ring_planetshine' | 'ring_colour_zone'
+  | 'ring_shadow_on_planet' | 'planet_shadow_on_ring' | 'ring_wave_phase'
+  | 'ring_wave_wavelength' | 'ring_wave_filter_weight' | 'particle_shape_family'
+  | 'particle_material_family' | 'particle_surface_contamination' | 'particle_lod';
+export type RingDebugFeature =
+  | 'ringlets' | 'densityWaves' | 'bendingWaves' | 'straw' | 'wakes' | 'ringShadow'
+  | 'planetShadow' | 'transmission' | 'planetshine' | 'specular' | 'shape'
+  | 'contamination' | 'rotation';
+export type RingDebugFeatures = Partial<Record<RingDebugFeature, boolean>>;
+export const RING_DEBUG_VIEWS: Readonly<Record<RingDebugView, number>>;
+export const RING_DEBUG_FEATURES: Readonly<Record<RingDebugFeature, number>>;
+
 // Type declarations for procedural-planets.
 // Parameter keys live in ./params.d.ts (generated from the engine defaults).
 
@@ -19,6 +37,7 @@ export type PlanetType = 'terrestrial' | 'gas' | 'star';
 export type PlanetMode = 'planet' | 'gas' | 'star';
 
 export type TerrestrialPresetName =
+  | 'rockyAsteroid' | 'ridgedRubblePile' | 'icyRingFragment' | 'cometNucleus'
   | 'terran' | 'desert' | 'ice' | 'moon' | 'lava' | 'ocean' | 'mars' | 'swamp' | 'alien' | 'ashen' | 'candy';
 export type GasPresetName = 'gasGiant' | 'ringed' | 'iceGiant' | 'toxic' | 'nebular';
 export type StarPresetName = 'sun' | 'redGiant' | 'blueGiant' | 'whiteDwarf' | 'ember' | 'eldritch';
@@ -173,6 +192,8 @@ export interface PlanetOptions extends PlanetParams {
   /** Custom starSurface() GLSL body (stars). */
   starShader?: string;
   name?: string;
+  /** Enable live optical and particle rings using an SI planet diameter and optional GM. */
+  ringPhysical?: PlanetRingPhysicalOptions & { diameterMeters: number; mu?: number };
 }
 
 export interface SerializedPlanet {
@@ -219,6 +240,8 @@ export interface ShaderResult { ok: boolean; error?: string }
 export class Planet extends Object3D {
   constructor(options?: PlanetOptions);
   readonly isPlanet: true;
+  /** True while rendering an irregular terrestrial body. */
+  readonly isSmallBody: boolean;
   /** 'terrestrial' | 'gas' | 'star' (Object3D.type is 'Planet'). */
   readonly planetType: PlanetType;
   /** Current parameters (treat as read-only; use set()). */
@@ -233,6 +256,15 @@ export class Planet extends Object3D {
   lightSource: LightSource;
   /** Shader clock in seconds (waves, star surface, gas flow). */
   time: number;
+  /** Enable close gas-ring detail with a physical diameter and optional GM (m³/s²). */
+  setRingDetail(diameterMeters?: number, mu?: number, options?: PlanetRingPhysicalOptions): this;
+  readonly ringPhysicalParameters: RingPhysicalParameters | null;
+  /** Inspect a ring component and optionally isolate its inputs. */
+  setRingDebug(view?: RingDebugView, features?: RingDebugFeatures): this;
+  /** SI simulation time and optional host axial rotation to cancel in the ring frame. */
+  setRingOrbitTime(seconds: number, bodySpin?: number): this;
+  /** Distance in world units to an active ring band, or Infinity. */
+  ringDistanceTo(position: Vector3): number;
   /** Integrated cloud clock. */
   cloudTime: number;
   /** Regional, timed weather: storms, hurricanes, rain, clear skies, lightning. */
@@ -348,6 +380,8 @@ export interface PlanetRenderOptions {
   target?: WebGLRenderTarget | null;
   /** Seconds to advance the planets' clocks (default: internal clock if autoUpdate). */
   delta?: number;
+  /** World position around which physical ring haze clears as the camera approaches. */
+  ringFocus?: Vector3;
 }
 
 /** Draws Planet objects with your WebGLRenderer (WebGL2). One per renderer. */
@@ -382,7 +416,15 @@ export class PlanetRenderer {
   dispose(): void;
 }
 
-export interface PlanetStats { fps: number; triangles: number; drawCalls: number; chunks: number; pending: number }
+export interface PlanetStats {
+  fps: number;
+  triangles: number;
+  drawCalls: number;
+  chunks: number;
+  pending: number;
+  /** Distance to the ring band when a physical diameter is configured. */
+  ringDistanceKm?: number;
+}
 
 export interface PlanetViewerOptions {
   /** Canvas to render into... */
@@ -495,6 +537,8 @@ export const DEFAULT_PARAMS: ResolvedPlanetParams;
 export const GAS_DEFAULTS: Partial<ResolvedPlanetParams>;
 export const STAR_DEFAULTS: Partial<ResolvedPlanetParams>;
 export const DEFAULT_STAR_BODY: string;
+/** Azimuth of the gas-giant tilt basis in radians. */
+export const GAS_TILT_AZIMUTH: number;
 export const PLANET_TYPES: Readonly<Record<'terrestrial' | 'planet' | 'gas' | 'star', PlanetMode>>;
 export const VERSION: string;
 

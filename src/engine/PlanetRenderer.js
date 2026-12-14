@@ -3,6 +3,7 @@ import { PlanetPipeline, setEmbedBlending, EMBED_GLSL, TONEMAP_GLSL } from './Pl
 import { ProgramWarmer } from './ProgramWarmer.js';
 import { ImpostorAtlas, impostorFragment } from './Impostors.js';
 import { fitPlanetCamera } from './planetCamera.js';
+import { RingDetail } from './RingDetail.js';
 
 // ============================================================================
 // PlanetRenderer — draws Planet objects with an existing THREE.WebGLRenderer.
@@ -114,10 +115,12 @@ export class PlanetRenderer {
     this._proxy = new THREE.PerspectiveCamera();
     this._proxy.matrixAutoUpdate = false;
     this._proxy.matrixWorldAutoUpdate = false;
+    this._ringFocusView = new THREE.Vector3();
     this._rect = new THREE.Vector4();
     this._list = [];
     this._entries = [];
     this._impostors = null;     // ImpostorAtlas, created with the first impostor
+    this._ringDetail = null;
     this._frame = 0;
     this._capture = new THREE.PerspectiveCamera();
     this._capture.matrixAutoUpdate = false;
@@ -162,9 +165,9 @@ export class PlanetRenderer {
    * Draw every visible Planet found in `planets` (a scene / object to
    * traverse, a Planet, or an array of Planets) as seen by `camera`.
    * Call it after rendering your own opaque scene into the same target.
-   * options: { target (default: the renderer's current target), delta (s) }
+   * options: { target (default: current target), delta (s), ringFocus (world position) }
    */
-  render(planets, camera, { target, delta } = {}) {
+  render(planets, camera, { target, delta, ringFocus } = {}) {
     const r = this.renderer;
     this.info.pending = 0;
     this.info.impostors = 0;
@@ -241,7 +244,7 @@ export class PlanetRenderer {
       const impostors = this._pickImpostors(drawn, camera, out);
       drawn.forEach(({ p, px }, i) => {
         if (impostors.has(p)) this._drawImpostor(p, camera, out);
-        else this._renderPlanet(p, camera, out, i === 0 && opt.background === 'stars', px);
+        else this._renderPlanet(p, camera, out, i === 0 && opt.background === 'stars', px, ringFocus);
       });
       this._impostors?.sweep(this._frame - 120);
     } finally {
@@ -273,6 +276,7 @@ export class PlanetRenderer {
     out.length = 0;
     const add = (material, offscreen) => out.push({ material, offscreen });
     const depthTest = this.options.depthTest;
+    planet._updatePhysicalRing();
     for (const mode of all ? MODES : [frame.mode]) {
       for (const m of planet._sceneMaterials(mode, all)) add(m, true);
       if (mode === 'gas') add(planet.gasJets.material, true);
@@ -285,6 +289,10 @@ export class PlanetRenderer {
         }
         if (clouds) add(passes.cloudMat, true);
       }
+    }
+    if (planet._physicalRing && (all || frame.mode === 'gas')) {
+      this._ringDetail ??= new RingDetail();
+      for (const material of this._ringDetail.materials) add(material, !!target);
     }
     const bloom = all || frame.bloom > 0.001;
     for (const mode of all ? ['planet', 'star'] : [frame.mode]) {
@@ -310,7 +318,7 @@ export class PlanetRenderer {
     return out;
   }
 
-  _renderPlanet(planet, camera, target, opaque, screenPx = Infinity) {
+  _renderPlanet(planet, camera, target, opaque, screenPx = Infinity, ringFocus) {
     const r = this.renderer;
     const pipe = this.pipeline;
     const opt = this.options;
@@ -345,9 +353,24 @@ export class PlanetRenderer {
     e.uLogDepthFC.value = r.capabilities.logarithmicDepthBuffer ? 2 / (Math.log(camera.far + 1) / Math.LN2) : 0;
     e.uBoundRadius.value = planet.boundingRadius;
     const p = planet.params;
+    const ring = planet._physicalRing;
     if (p.mode === 'gas' && p.gasRingsEnabled) {
       e.uRingAxis.value.copy(planet.uniforms.uGasAxis.value);
       e.uRingRange.value.set(p.radius * p.gasRingInner, p.radius * p.gasRingOuter);
+      const { uRingFade, uRingDepthClamp } = planet.ringMat.uniforms;
+      const localDistance = planet._ringDistanceLocal(camLocal);
+      uRingDepthClamp.value = localDistance <= px.near * 2;
+      uRingFade.value.set(0, 0);
+      if (ring) {
+        const metresPerUnit = planet.ringDetail.radiusMeters / p.radius;
+        const metresPerWorldUnit = metresPerUnit / planet.matrixWorld.getMaxScaleOnAxis();
+        const focalPixels = 0.5 * pipe.width * camera.projectionMatrix.elements[0];
+        const near = camera.near * metresPerWorldUnit;
+        const focusView = ringFocus && this._ringFocusView.copy(ringFocus)
+          .applyMatrix4(camera.matrixWorldInverse).multiplyScalar(metresPerWorldUnit);
+        ring.prepare(camLocal, planet.gasGroup.quaternion, px, metresPerUnit, planet.ringOrbitTime, focalPixels, near, planet.ringBodySpin, focusView);
+        this._ringDetail.prepare(planet, ring, camera, pipe.width, focalPixels, planet.ringOrbitTime);
+      }
     } else {
       e.uRingRange.value.set(0, 0);
     }
@@ -370,17 +393,22 @@ export class PlanetRenderer {
         && planet.weather._fxActive(planet.uniforms);
     }
 
+    const output = embed ? this._outputMode(target) : 0;
     pipe.render(passes, planet._scene, px, {
       ...frame,
+      physicalRings: !!ring,
       weatherFx,
       camDist,
       embed,
       depthTest: opt.depthTest,
       depthWrite: embed && opt.depthWrite,
-      output: embed ? this._outputMode(target) : 0,
+      output,
       rect,
       setHostScissor: (rc) => this._setHostScissor(target, rc),
     }, target);
+    if (ring && (ring.debugView === 0 || ring.debugView >= 16)) this._ringDetail.render(r, target, {
+      output, depthTest: !embed || opt.depthTest, depthWrite: !embed || opt.depthWrite,
+    });
   }
 
   // ---------------------------------------------------------------- impostors
@@ -397,7 +425,7 @@ export class PlanetRenderer {
       const opaque = i === 0 && opt.background === 'stars';
       // hysteresis: a planet leaves impostor mode 25% above the entry size
       const limit = opt.impostorPixels * (p._impostorMode ? 1.25 : 1);
-      p._impostorMode = !opaque && p.params.mode !== 'star' && px < limit;
+      p._impostorMode = !opaque && !p.isSmallBody && p.params.mode !== 'star' && px < limit;
       if (p._impostorMode) want.push(it);
     });
     if (!want.length) return set;
@@ -519,6 +547,14 @@ export class PlanetRenderer {
     if (p.mode === 'gas' && p.gasRingsEnabled) {
       e.uRingAxis.value.copy(planet.uniforms.uGasAxis.value);
       e.uRingRange.value.set(p.radius * p.gasRingInner, p.radius * p.gasRingOuter);
+      planet.ringMat.uniforms.uRingFade.value.set(0, 0);
+      planet.ringMat.uniforms.uRingDepthClamp.value = false;
+      if (planet._physicalRing) {
+        const ring = planet._physicalRing;
+        ring.prepare(local, planet.gasGroup.quaternion, cam, planet.ringDetail.radiusMeters / p.radius,
+          planet.ringOrbitTime, 0.5 * entry.slot.s * cam.projectionMatrix.elements[0], 0, planet.ringBodySpin);
+        for (const bin of ring.uniforms.uPRBins.value) bin.w = 0;
+      }
     } else {
       e.uRingRange.value.set(0, 0);
     }
@@ -541,6 +577,7 @@ export class PlanetRenderer {
     try {
       pipe.render(passes, planet._scene, cam, {
         ...frame,
+        physicalRings: !!planet._physicalRing,
         camDist: d,
         embed: true,
         depthTest: false,
@@ -775,5 +812,6 @@ export class PlanetRenderer {
     this.pipeline.dispose();
     this.warmer.dispose();
     this._impostors?.dispose();
+    this._ringDetail?.dispose();
   }
 }
