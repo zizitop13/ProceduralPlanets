@@ -73,7 +73,7 @@ uniform vec4 uPRWake;        // mean coverage (-1 off), strength, start τ, end 
 uniform vec4 uPRWakeSpacing; // min, max, critical-wavelength multiplier times G, tile size in spacings
 uniform vec2 uPRWakeChart;   // anchor remainder and radial chart width
 uniform vec3 uPRStraw;       // mean coverage (-1 off), density multiplier minus one, longitude repeats
-uniform float uPRStrawStart, uPRStrawSize;
+uniform float uPRStrawStart, uPRStrawSize, uPRStrawWidth;
 uniform int uPRVolumeSamples, uPRStellarSamples;
 uniform float uPRWakeSamples[8], uPRStrawSamples[8];
 
@@ -217,8 +217,8 @@ float ringOmegaDelta(float dr) {
   return uPRTime.y * (pow(1.0 + x, -1.5) - 1.0);
 }
 
-uint ringCoTurn(RingPoint p) {
-  float turns = (p.theta - ringOmegaDelta(p.dr) * uPRTime.x) / ringTurn;
+uint ringCoTurn(RingPoint p, float dr) {
+  float turns = (p.theta - ringOmegaDelta(dr) * uPRTime.x) / ringTurn;
   float offset = abs(turns - trunc(turns));
   uint ticks = uint(offset * ringUintRange);
   return turns >= 0.0 ? uPRCoTurn + ticks : uPRCoTurn - ticks;
@@ -227,16 +227,13 @@ uint ringCoTurn(RingPoint p) {
 // thousands of repeats around the ring. Overflows are intentional (mod 2^32).
 float ringLongitude(uint coTurn, float repeats) { return float(coTurn * uint(repeats)) / ringUintRange; }
 
-vec2 ringWakeChart(RingPoint p, float chartOffset, uint coTurn, float row) {
-  float dr = chartOffset - uPRWakeChart.x;
-  // Clamp the reference point at either radial edge as on the CPU.
-  dr = clamp(dr, -uPRScale.z, uPRScale.w - uPRScale.z);
+vec2 ringWakeChart(RingPoint p, float dr, uint coTurn, float phase) {
   float radius = uPRScale.y + dr;
   float omega = uPRTime.y + ringOmegaDelta(dr);
   float critical = uPRWakeSpacing.z * uPRTime.w * physicalBase(dr) / (omega * omega);
   float size = uPRWakeSpacing.w * clamp(critical, uPRWakeSpacing.x, uPRWakeSpacing.y);
   float repeats = max(1.0, floor(ringTurn * radius / size + 0.5));
-  float coverage = texture(uPRWakeMap, vec2((p.dr - dr) / size, ringLongitude(coTurn, repeats) + 0.5 * mod(row, 2.0))).r;
+  float coverage = texture(uPRWakeMap, vec2((p.dr - dr) / size, ringLongitude(coTurn, repeats) + phase)).r;
   return vec2(coverage, uPRWakeWidth * size / uPRWakeSpacing.w);
 }
 
@@ -279,24 +276,33 @@ float physicalDepth(RingPoint p, vec2 radialDerivative, vec2 angularDerivative, 
   for (int i = 0; i < uPRStrawCount; i++) coverage = max(coverage, uPRStrawRegion[i].w * ringRegion(p.dr, uPRStrawRegion[i]));
   float strength = uPRWake.y * smoothstep(uPRWake.z, uPRWake.w, base);
   if ((uPRWake.x >= 0.0 && strength > 0.0) || (uPRStraw.x >= 0.0 && coverage > 0.0)) {
-    uint coTurn = ringCoTurn(p);
+    float chart = (p.dr + uPRWakeChart.x) / uPRWakeChart.y, row = floor(chart);
+    float blend = smoothstep(0.0, 1.0, fract(chart));
+    // Match the two co-rotating CPU charts, including the clamped outer edge.
+    vec2 dr = clamp((row + vec2(0.0, 1.0)) * uPRWakeChart.y - uPRWakeChart.x,
+                    -uPRScale.z, uPRScale.w - uPRScale.z);
+    uint index = uint(max(0.0, row + uPRWakeRow));
+    vec2 phase = vec2(ringHash01(uPRSeed, index), ringHash01(uPRSeed, index + 1u));
+    uint turnA = ringCoTurn(p, dr.x), turnB = ringCoTurn(p, dr.y);
     if (uPRWake.x >= 0.0 && strength > 0.0) {
-      float chart = (p.dr + uPRWakeChart.x) / uPRWakeChart.y, row = floor(chart);
-      float blend = smoothstep(0.0, 1.0, fract(chart));
       float w = mix(uPRWakeSamples[sampleIndex], uPRWakeSamples[(5 * sampleIndex + 3) % 8], blend);
-      if (footprint < 2.0 * uPRWakeWidth * uPRWakeSpacing.y) {
-        vec2 a = ringWakeChart(p, row * uPRWakeChart.y, coTurn, row + uPRWakeRow);
-        vec2 b = ringWakeChart(p, (row + 1.0) * uPRWakeChart.y, coTurn, row + uPRWakeRow + 1.0);
+      if (footprint < uPRWakeWidth * uPRWakeSpacing.y) {
+        vec2 a = ringWakeChart(p, dr.x, turnA, phase.x);
+        vec2 b = ringWakeChart(p, dr.y, turnB, phase.y);
         vec2 coverage = mix(a, b, blend);
-        w = mix(w, coverage.x, 1.0 - smoothstep(0.5 * coverage.y, 2.0 * coverage.y, footprint));
+        w = mix(w, coverage.x, 1.0 - smoothstep(0.5 * coverage.y, coverage.y, footprint));
       }
       depth *= (1.0 - strength + 4.0 * strength * w) / (1.0 - strength + 4.0 * strength * uPRWake.x);
     }
     if (uPRStraw.x >= 0.0 && coverage > 0.0) {
       float field = uPRStrawSamples[(sampleIndex * 3 + 1) % 8];
-      float resolve = 1.0 - smoothstep(uPRStrawSize / 128.0, uPRStrawSize / 16.0, footprint);
-      if (resolve > 0.0) field = mix(field, texture(uPRStrawMap,
-        vec2(uPRStrawStart + p.dr / uPRStrawSize, ringLongitude(coTurn, uPRStraw.z))).r, resolve);
+      float resolve = 1.0 - smoothstep(0.5 * uPRStrawWidth, uPRStrawWidth, footprint);
+      if (resolve > 0.0) {
+        float x = uPRStrawStart + p.dr / uPRStrawSize;
+        float a = texture(uPRStrawMap, vec2(x, ringLongitude(turnA, uPRStraw.z) + phase.x)).r;
+        float b = texture(uPRStrawMap, vec2(x, ringLongitude(turnB, uPRStraw.z) + phase.y)).r;
+        field = mix(field, mix(a, b, blend), resolve);
+      }
       float amount = uPRStraw.y * coverage;
       depth *= (1.0 + amount * field) / (1.0 + amount * uPRStraw.x);
     }

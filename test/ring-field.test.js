@@ -230,6 +230,28 @@ describe('physical optical depth', () => {
     expect(periodic / strata).toBeLessThan(1e-8);
   });
 
+  it('keeps short clumps together across a day of differential rotation', () => {
+    const p = model({
+      wake: {},
+      strawRegions: [{ inner: radius - 500, outer: radius + 500, coverage: 1 }],
+    });
+    const day = 86400;
+    // Follow two neighbouring points near a chart centre at that centre's rate.
+    // The adjacent chart contributes less than 0.000004 at this offset.
+    const advance = orbitalAngularVelocity(radius, p) * day;
+    for (const field of [selfGravityWake, strawStructure]) {
+      const samples = [];
+      for (let i = 0; i < 64; i++) {
+        const theta = TAU * hash01(77, i);
+        const r = radius + (i % 2 ? 4 : -4);
+        const initial = field(r, theta, 0, 0.8, p);
+        samples.push(initial);
+        expect(field(r, theta + advance, day, 0.8, p)).toBeCloseTo(initial, 4);
+      }
+      expect(Math.max(...samples) - Math.min(...samples)).toBeGreaterThan(0.1);
+    }
+  });
+
   it('scales co-orbiting moonlet depletion by the Hill radius', () => {
     const time = 1500,
       p = model({
