@@ -597,6 +597,7 @@ ${NOISE_FUNCTIONS_GLSL}
 ${TOON_GLSL}
 ${ATMOSPHERE_GLSL}
 ${GAS_UNIFORMS_GLSL}
+#define PP_RING_VIEW
 ${RING_GLSL}
 
 #ifdef PP_PHYSICAL_RINGS
@@ -657,8 +658,6 @@ void main() {
   vec2 dr = vec2(dFdx(hit.point.dr), dFdy(hit.point.dr)), da = ringAngularDerivative(hit.point);
   vec2 displacement = ray.xz * hit.distance;
   float footprint = max(length(dFdx(displacement)), length(dFdy(displacement)));
-  // Particle approach fades the diffuse sheet. The surviving population
-  // continues to extinguish the background through the finite column.
   float coverage = smoothstep(100.0, 3000.0, hit.distance);
   if (uPRFocus.w < 1.0) {
     // Follow the ship's neighbourhood, including the ring past the ship.
@@ -666,6 +665,8 @@ void main() {
     coverage *= mix(uPRFocus.w, 1.0, smoothstep(1500.0, 3000.0, fromFocus));
   }
   if (intervals.x >= intervals.y) discard;
+  // The volume retains the light of the unresolved grains at close range.
+  coverage = mix(coverage, 1.0, ringIceWeight(hit.distance));
   vec3 sun = transpose(uPRRingToWorld) * uSunDir;
   float incidence = dot(sun, hit.normal);
   float slope = dot(ray, hit.normal);
@@ -675,17 +676,37 @@ void main() {
   bool inside = uPREye.x >= 0.0 && uPRScale.z >= 0.0 &&
     abs(uPREye.y - ringHeight(RingPoint(0.0, 0.0)).x) < 4.0 * uPREye.z;
   vec2 moments;
+  float crestLight = 0.0;
   if (abs(slope) < 0.01 || inside || hit.column <= 1e-7 || intervals.z < intervals.w
       || crossesPeakArc(hit.point, ray, intervals.y - intervals.x)) {
-    float path = ringVolumeOpticalDepth(origin, ray, intervals.xy, dr, da, footprint, -rayView.z);
-    if (path < 16.0 && intervals.z < intervals.w) path +=
-      ringVolumeOpticalDepth(origin, ray, intervals.zw, dr, da, footprint, -rayView.z);
+    vec3 path = ringVolumeOpticalDepth(origin, ray, intervals.xy, dr, da, footprint, -rayView.z);
+    if (path.x < 16.0 && intervals.z < intervals.w) {
+      vec3 farPath = ringVolumeOpticalDepth(origin, ray, intervals.zw, dr, da, footprint, -rayView.z);
+      path += farPath * vec3(1.0, vec2(exp(-path.x)));
+    }
     // Scale height and stellar air mass are separate. Use the actual view
     // column to derive an effective normal depth for the scattering moment.
     optical.x = max(optical.x, 1.0);
-    moments = ringMoments(min(16.0, path) / optical.x, optical);
+    moments = ringMoments(min(16.0, path.x) / optical.x, optical);
+    moments.y *= max(0.0, 1.0 + path.y / max(1e-6, 1.0 - moments.x));
+    crestLight = path.z;
   } else {
-    moments = physicalRingMoments(hit.point, dr, da, footprint, optical, unresolved);
+    // Stratify the thin layer in Gaussian mass, keeping the analytic
+    // column and existing footprint quadrature for unresolved structures.
+    vec2 ice = vec2(1.0);
+    if (footprint > 120.0) {
+      ice = ringIceSample(hit.point, origin.y + ray.y * hit.distance, sun, footprint, hit.distance, 2.0 * uPREye.z);
+    } else if (ringIceWeight(hit.distance) > 0.0) {
+      ice = vec2(0.0);
+      for (int i = 0; i < 4; i++) {
+        float dz = (float(i) - 1.5) * 0.76 * uPREye.z;
+        float t = clamp(hit.distance + dz * hit.normal.y / slope, intervals.x, intervals.y);
+        vec3 at = origin + ray * t;
+        ice += 0.25 * ringIceSample(physicalCoordinates(at.xz), at.y, sun, footprint, t, 2.0 * uPREye.z);
+      }
+    }
+    moments = physicalRingMoments(hit.point, dr, da, footprint, optical, unresolved * ice.x);
+    moments.y *= ice.y;
   }
   float alpha = 1.0 - moments.x;
   if (alpha <= 0.0 && uPRDebugView == 0) discard;
@@ -696,7 +717,7 @@ void main() {
   float cosine = dot(sun, ray);
   float phase = 4.0 * PI * (0.75 * phaseHG(cosine, 0.55) + 0.25 * phaseHG(cosine, -0.35));
   vec3 albedo = radialRingReflectance(hit.point, dr);
-  vec3 scattered = albedo * (lit * phase * moments.y * 0.22) * uPRMaterial.a;
+  vec3 scattered = albedo * ((lit * phase * moments.y + planetShadow * phase * crestLight) * 0.22) * uPRMaterial.a;
   vec3 specular = vec3(lit * alpha * ringSpecular(incidence >= 0.0 ? hit.normal : -hit.normal, sun, -ray, uPRTime.z));
   vec3 planetshine = ringPlanetshine(point, sun, -ray, planetRadius, albedo) * alpha;
   vec3 color = (scattered + specular + planetshine) * SUN_E * uSunIntensity * coverage;

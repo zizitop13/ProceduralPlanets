@@ -291,6 +291,7 @@ export class PlanetRenderer {
       }
     }
     if (planet._physicalRing && (all || frame.mode === 'gas')) {
+      if (!all && !pipe._noiseBaked) add(pipe.noiseMat, true);
       this._ringDetail ??= new RingDetail();
       for (const material of this._ringDetail.materials) add(material, !!target);
     }
@@ -407,6 +408,7 @@ export class PlanetRenderer {
       setHostScissor: (rc) => this._setHostScissor(target, rc),
     }, target);
     if (ring && (ring.debugView === 0 || ring.debugView >= 16)) this._ringDetail.render(r, target, {
+      ringLight: pipe.sceneRT.texture,
       output, depthTest: !embed || opt.depthTest, depthWrite: !embed || opt.depthWrite,
     });
   }
@@ -763,8 +765,8 @@ export class PlanetRenderer {
 
     if (bake) {
       // 2. noise volumes (shared by every planet with clouds)
-      const needsNoise = items.some(({ planet }) => planet.params.mode === 'planet'
-        && (planet.params.cloudsEnabled || planet.uniforms.uCloudShadowStr.value > 0));
+      const needsNoise = items.some(({ planet }) => planet._physicalRing || (planet.params.mode === 'planet'
+        && (planet.params.cloudsEnabled || planet.uniforms.uCloudShadowStr.value > 0)));
       if (needsNoise) {
         const total = pipe.noiseRT.depth + pipe.erosionRT.depth;
         while (!gpu(() => pipe.bakeNoiseSlice(32))) {
