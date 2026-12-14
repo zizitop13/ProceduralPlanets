@@ -69,9 +69,9 @@ export const WAKE_DEFAULTS = Object.freeze({
   spacingMultiplier: 1.5,
   minSpacing: 20,
   maxSpacing: 200,
-  lengthInSpacings: 6,
+  lengthInSpacings: 2,
   widthInSpacings: 0.25,
-  strength: 0.85,
+  strength: 0.6,
   strengthStart: 0.2,
   strengthEnd: 0.8,
   radialChartWidth: 4000,
@@ -81,14 +81,14 @@ export const STRAW_DEFAULTS = Object.freeze({
   length: 1500,
   width: 150,
   minLength: 500,
-  maxLength: 5000,
+  maxLength: 1600,
   minWidth: 75,
   maxWidth: 300,
   pitch: (12 * Math.PI) / 180,
   centreDensity: 1e-6,
-  densityMultiplier: 5,
+  densityMultiplier: 3,
   fragmentationWavelength: 100,
-  fragmentationAmplitude: 0.4,
+  fragmentationAmplitude: 0.65,
   tileWidth: 16_000,
 });
 
@@ -842,7 +842,7 @@ export function wakeSpacing(r, opticalDepth, p) {
 // A chart is a short annular strip with a periodic longitude. Adjacent wake
 // charts are blended so accumulated changes to spacing do not stretch the
 // pattern near the longitude seam. Each chart uses the local instability
-// wavelength at its centre. Both charts shear at the particle's actual Ω(r).
+// wavelength at its centre.
 export function wakeChart(row, p) {
   const radius = clamp(p.innerRadius + row * p.wake.radialChartWidth, p.innerRadius, p.outerRadius);
   const size = p.wake.tileSpacings * wakeSpacing(radius, baseOpticalDepth(radius, p), p);
@@ -850,33 +850,37 @@ export function wakeChart(row, p) {
   return { radius, size, repeats };
 }
 
+// Advect each strip at its centre's orbital rate. Differential rotation
+// between strips remains, but cannot shear individual clumps indefinitely.
+function clusterCoverage(r, theta, t, p, tile) {
+  const position = (r - p.innerRadius) / p.wake.radialChartWidth,
+    row = Math.floor(position);
+  const coverage = (index) => {
+    const chart = wakeChart(index, p);
+    const turns = fract((theta - wrapAngle(orbitalAngularVelocity(chart.radius, p) * t)) / TAU);
+    const phase = hash01(p.seed, index);
+    if (tile === p.strawTile)
+      return sampleCoverage(
+        tile,
+        (r - p.innerRadius) / p.straw.tileWidth,
+        turns * p.strawRepeats + phase,
+      );
+    return sampleCoverage(tile, (r - chart.radius) / chart.size, turns * chart.repeats + phase);
+  };
+  return mix(coverage(row), coverage(row + 1), smoothstep(0, 1, position - row));
+}
+
 export function selfGravityWake(r, theta, t, opticalDepth, p) {
   const strength =
     p.wake.strength * smoothstep(p.wake.strengthStart, p.wake.strengthEnd, opticalDepth);
   if (!p.wakeTile || strength === 0) return 1;
-  const position = (r - p.innerRadius) / p.wake.radialChartWidth,
-    row = Math.floor(position);
-  const turns = fract((theta - wrapAngle(orbitalAngularVelocity(r, p) * t)) / TAU);
-  const coverage = (index) => {
-    const chart = wakeChart(index, p);
-    return sampleCoverage(
-      p.wakeTile,
-      (r - chart.radius) / chart.size,
-      turns * chart.repeats + 0.5 * (index & 1),
-    );
-  };
-  const w = mix(coverage(row), coverage(row + 1), smoothstep(0, 1, position - row));
+  const w = clusterCoverage(r, theta, t, p, p.wakeTile);
   return (1 - strength + 4 * strength * w) / (1 - strength + 4 * strength * p.wakeTile.mean);
 }
 
 export function strawStructure(r, theta, t, coverage, p) {
   if (!p.strawTile || coverage <= 0) return 1;
-  const turns = fract((theta - wrapAngle(orbitalAngularVelocity(r, p) * t)) / TAU);
-  const aggregate = sampleCoverage(
-    p.strawTile,
-    (r - p.innerRadius) / p.straw.tileWidth,
-    turns * p.strawRepeats,
-  );
+  const aggregate = clusterCoverage(r, theta, t, p, p.strawTile);
   const amount = (p.straw.densityMultiplier - 1) * coverage;
   return (1 + amount * aggregate) / (1 + amount * p.strawTile.mean);
 }

@@ -250,6 +250,7 @@ export class PhysicalRing {
       ),
       uPRStrawStart: uniform(0),
       uPRStrawSize: uniform(model.straw.tileWidth),
+      uPRStrawWidth: uniform(model.straw.width),
       uPRWakeSamples: uniform(coverageSamples(model.wakeTile)),
       uPRStrawSamples: uniform(coverageSamples(model.strawTile)),
     };
@@ -338,7 +339,7 @@ export class PhysicalRing {
     u.uPRTrackAnchor.value.set(track, radialOffset - track * RING_TRACK_SPACING);
     const chart = radialOffset / p.wake.radialChartWidth;
     u.uPRWakeChart.value.x = (chart - Math.floor(chart)) * p.wake.radialChartWidth;
-    u.uPRWakeRow.value = Math.floor(chart) & 1;
+    u.uPRWakeRow.value = Math.floor(chart);
     u.uPRStrawStart.value = fract(radialOffset / p.straw.tileWidth);
     p.gaps.forEach((gap, i) => {
       u.uPRGap.value[i].set(gap.centre - radius, gap.width, gap.opacityReduction);
