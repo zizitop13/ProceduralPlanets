@@ -1843,7 +1843,7 @@ export class PlanetPipeline {
       this._blit(passes.lutMat, passes.lutRT);
       passes.lutDirty = false;
     }
-    if (opts.physicalRings && !this._noiseBaked) this._bakeNoise();
+    if (opts.physicalRings && !this._noiseBaked) this.bakeNoiseSlice(opts.physicalRings.iceNoiseLayers);
     if (planet) {
       if (clouds || u.uCloudShadowStr.value > 0) {
         if (!this._noiseBaked) this._bakeNoise();

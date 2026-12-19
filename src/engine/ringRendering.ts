@@ -35,6 +35,7 @@ import {
   UINT_RANGE,
   wrapAngle,
 } from './ringPhysics.js';
+import { RING_ICE_RANGE, ringDistance } from './ringField.js';
 import { gnoise } from './PlanetHeightSampler.js';
 import { ringFeatureMask, RING_DEBUG_VIEWS } from './ringDebug.js';
 import { meanRingReflectance, prepareRingColourAnchor } from './ringMaterial.js';
@@ -259,6 +260,16 @@ export class PhysicalRing {
     };
     for (const bin of model.bins)
       this.uniforms.uPRBins.value[bin.index].set(bin.min, bin.max, bin.opticalFraction, 0);
+  }
+
+  // The planet pipeline shares one noise bake between clouds and ring ice.
+  // Start it on approach, and finish immediately for a close camera jump.
+  get iceNoiseLayers() {
+    if (this.debugFeatures.volumetricIce === false) return 0;
+    const { innerRadius, outerRadius, halfThickness } = this.model;
+    const distance = ringDistance(this.eye, innerRadius, outerRadius) - halfThickness;
+    if (distance > 2 * RING_ICE_RANGE) return 0;
+    return distance > RING_ICE_RANGE ? 8 : Infinity;
   }
 
   setDebug(view: keyof typeof RING_DEBUG_VIEWS, features: RingDebugFeatures) {

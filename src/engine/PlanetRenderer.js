@@ -397,7 +397,7 @@ export class PlanetRenderer {
     const output = embed ? this._outputMode(target) : 0;
     pipe.render(passes, planet._scene, px, {
       ...frame,
-      physicalRings: !!ring,
+      physicalRings: ring,
       weatherFx,
       camDist,
       embed,
@@ -579,7 +579,7 @@ export class PlanetRenderer {
     try {
       pipe.render(passes, planet._scene, cam, {
         ...frame,
-        physicalRings: !!planet._physicalRing,
+        physicalRings: planet._physicalRing,
         camDist: d,
         embed: true,
         depthTest: false,

@@ -1,3 +1,5 @@
+import { RING_ICE_RANGE } from './ringField.js';
+
 // The same precomputed Perlin-Worley shapes and erosion used by planet clouds.
 // Only the view ray needs this detail. Planet shadows keep the mean column.
 export const RING_ICE_GLSL = /* glsl */ `
@@ -6,7 +8,7 @@ uniform highp sampler3D uCloudNoise, uCloudErosion;
 uniform vec2 uPRIceAnchor; // radial phase and integer longitude repeats
 
 float ringIceWeight(float distance) {
-  return ringFeatureEnabled(PR_VOLUMETRIC_ICE) ? 1.0 - smoothstep(200000.0, 500000.0, distance) : 0.0;
+  return ringFeatureEnabled(PR_VOLUMETRIC_ICE) ? 1.0 - smoothstep(200000.0, ${RING_ICE_RANGE.toFixed(1)}, distance) : 0.0;
 }
 
 // Use the wake strips' orbital frame rather than wind or a camera-relative

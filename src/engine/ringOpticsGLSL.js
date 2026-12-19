@@ -234,7 +234,9 @@ vec2 ringWakeChart(RingPoint p, float dr, uint coTurn, float phase) {
   float critical = uPRWakeSpacing.z * uPRTime.w * physicalBase(dr) / (omega * omega);
   float size = uPRWakeSpacing.w * clamp(critical, uPRWakeSpacing.x, uPRWakeSpacing.y);
   float repeats = max(1.0, floor(ringTurn * radius / size + 0.5));
-  float coverage = texture(uPRWakeMap, vec2((p.dr - dr) / size, ringLongitude(coTurn, repeats) + phase)).r;
+  // Coverage maps have one level. Implicit derivatives inside the ray loops
+  // can force shader translators to unroll the enclosing loops.
+  float coverage = textureLod(uPRWakeMap, vec2((p.dr - dr) / size, ringLongitude(coTurn, repeats) + phase), 0.0).r;
   return vec2(coverage, uPRWakeWidth * size / uPRWakeSpacing.w);
 }
 
@@ -302,8 +304,8 @@ float physicalDepth(RingPoint p, vec2 radialDerivative, vec2 angularDerivative, 
       float resolve = 1.0 - smoothstep(0.5 * uPRStrawWidth, uPRStrawWidth, footprint);
       if (resolve > 0.0) {
         float x = uPRStrawStart + p.dr / uPRStrawSize;
-        float a = texture(uPRStrawMap, vec2(x, ringLongitude(turnA, uPRStraw.z) + phase.x)).r;
-        float b = texture(uPRStrawMap, vec2(x, ringLongitude(turnB, uPRStraw.z) + phase.y)).r;
+        float a = textureLod(uPRStrawMap, vec2(x, ringLongitude(turnA, uPRStraw.z) + phase.x), 0.0).r;
+        float b = textureLod(uPRStrawMap, vec2(x, ringLongitude(turnB, uPRStraw.z) + phase.y), 0.0).r;
         field = mix(field, mix(a, b, blend), resolve);
       }
       float amount = uPRStraw.y * coverage;
@@ -556,8 +558,7 @@ vec3 ringVolumeOpticalDepth(vec3 origin, vec3 direction, vec2 limits,
   float previous = limits.x;
   float opticalDepth = 0.0;
   vec2 light = vec2(0.0);
-  for (int i = 0; i < 64; i++) {
-    if (i >= count) break;
+  for (int i = 0; i < count; i++) {
     float t = limits.x + (float(i) + 0.5) * stepLength;
     vec2 relative = vec2(-0.5, 0.5) * stepLength;
     if (nearWeight > 0.0) {
@@ -624,21 +625,23 @@ vec3 ringVolumeOpticalDepth(vec3 origin, vec3 direction, vec2 limits,
 float ringSolarTransmission(vec3 origin, vec3 ray, float maxDistance, vec2 dr, vec2 da, float footprint, int sampleIndex) {
   vec4 intervals = ringRayIntervals(origin, ray, 0.0, maxDistance);
   if (intervals.x >= intervals.y && intervals.z >= intervals.w) return 1.0;
-  if (abs(ray.y) < 0.01) {
-    float path = ringVolumeOpticalDepth(origin, ray, intervals.xy, dr, da, footprint, 0.0).x;
-    if (path < 16.0) path += ringVolumeOpticalDepth(origin, ray, intervals.zw, dr, da, footprint, 0.0).x;
-    return exp(-min(16.0, path));
-  }
-  float transmission = 1.0;
-  for (int i = 0; i < 2; i++) {
+  bool grazing = abs(ray.y) < 0.01;
+  float transmission = 1.0, path = 0.0;
+  int count = intervals.z < intervals.w ? 2 : 1;
+  for (int i = 0; i < count; i++) {
     vec2 section = i == 0 ? intervals.xy : intervals.zw;
     if (section.x >= section.y) continue;
+    if (grazing) {
+      path += ringVolumeOpticalDepth(origin, ray, section, dr, da, footprint, 0.0).x;
+      if (path >= 16.0) break;
+      continue;
+    }
     RingRay hit = ringRaySegment(origin, ray, section);
     if (hit.column <= 0.0) continue;
     float depth = physicalDepth(hit.point, dr, da, footprint, sampleIndex);
     transmission *= ringGapMoments(depth, hit.point, hit.point.dr, abs(dr.x) + abs(dr.y),
       vec3(hit.column, 0.0, 1.0)).x;
   }
-  return transmission;
+  return grazing ? exp(-min(16.0, path)) : transmission;
 }
 `;
