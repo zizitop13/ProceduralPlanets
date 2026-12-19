@@ -13,6 +13,7 @@ import {
   RING_TRACK_MEAN,
   RING_TRACK_SPACING,
 } from './ringPhysics.js';
+import { RING_ICE_GLSL } from './ringIceGLSL.js';
 import { RING_DEBUG_GLSL } from './ringDebug.js';
 import { RING_DISTURBANCES_GLSL, RING_STRUCTURE_SHADOW_GLSL } from './ringDisturbancesGLSL.js';
 
@@ -233,9 +234,13 @@ vec2 ringWakeChart(RingPoint p, float dr, uint coTurn, float phase) {
   float critical = uPRWakeSpacing.z * uPRTime.w * physicalBase(dr) / (omega * omega);
   float size = uPRWakeSpacing.w * clamp(critical, uPRWakeSpacing.x, uPRWakeSpacing.y);
   float repeats = max(1.0, floor(ringTurn * radius / size + 0.5));
-  float coverage = texture(uPRWakeMap, vec2((p.dr - dr) / size, ringLongitude(coTurn, repeats) + phase)).r;
+  // Coverage maps have one level. Implicit derivatives inside the ray loops
+  // can force shader translators to unroll the enclosing loops.
+  float coverage = textureLod(uPRWakeMap, vec2((p.dr - dr) / size, ringLongitude(coTurn, repeats) + phase), 0.0).r;
   return vec2(coverage, uPRWakeWidth * size / uPRWakeSpacing.w);
 }
+
+${RING_ICE_GLSL}
 
 float ringGapAt(float dr, vec3 gap) {
   float x = 2.0 * (dr - gap.x) / gap.y;
@@ -299,8 +304,8 @@ float physicalDepth(RingPoint p, vec2 radialDerivative, vec2 angularDerivative, 
       float resolve = 1.0 - smoothstep(0.5 * uPRStrawWidth, uPRStrawWidth, footprint);
       if (resolve > 0.0) {
         float x = uPRStrawStart + p.dr / uPRStrawSize;
-        float a = texture(uPRStrawMap, vec2(x, ringLongitude(turnA, uPRStraw.z) + phase.x)).r;
-        float b = texture(uPRStrawMap, vec2(x, ringLongitude(turnB, uPRStraw.z) + phase.y)).r;
+        float a = textureLod(uPRStrawMap, vec2(x, ringLongitude(turnA, uPRStraw.z) + phase.x), 0.0).r;
+        float b = textureLod(uPRStrawMap, vec2(x, ringLongitude(turnB, uPRStraw.z) + phase.y), 0.0).r;
         field = mix(field, mix(a, b, blend), resolve);
       }
       float amount = uPRStraw.y * coverage;
@@ -474,12 +479,12 @@ float ringLiftWeight(vec3 direction, float distance, float lift) {
   return smoothstep(2.0, 4.0, pixels);
 }
 
-float ringColumn(RingPoint p, float centre, float slope, vec2 relative, vec3 ray, float viewDistance) {
-  float column = ringGaussianColumn(centre, slope, relative, uPREye.z);
-  vec3 peak = ringPeak(p);
-  if (peak.y <= 0.0) return column;
-  float weight = viewDistance > 0.0 ? ringLiftWeight(ray, viewDistance, peak.x) : 1.0;
-  return mix(column, ringGaussianColumn(centre - peak.x, slope, relative, peak.z), peak.y * weight);
+// Keep the two columns separate for lighting. Both draw from the same
+// optical depth, including when a subpixel peak collapses into the layer.
+vec2 ringColumn(vec3 peak, float centre, float slope, vec2 relative) {
+  float base = ringGaussianColumn(centre, slope, relative, uPREye.z);
+  float raised = peak.y > 0.0 ? ringGaussianColumn(centre - peak.x, slope, relative, peak.z) : 0.0;
+  return vec2((1.0 - peak.y) * base, peak.y * raised);
 }
 
 struct RingRay {
@@ -509,8 +514,8 @@ RingRay ringRaySegment(vec3 origin, vec3 dir, vec2 limits) {
   RingPoint p = physicalCoordinates(origin.xz + dir.xz * t);
   vec3 h = ringHeight(p), normal = ringNormal(p, h);
   float slope = dot(dir, normal) / normal.y;
-  float column = ringColumn(p, origin.y + dir.y * t - h.x, slope, limits - t, dir, 0.0);
-  return RingRay(p, normal, t, column);
+  vec2 column = ringColumn(ringPeak(p), origin.y + dir.y * t - h.x, slope, limits - t);
+  return RingRay(p, normal, t, column.x + column.y);
 }
 
 // A peak projects above its footprint. Trace the full column whenever
@@ -529,52 +534,114 @@ bool crossesPeakArc(RingPoint p, vec3 ray, float span) {
   return false;
 }
 
-float ringVolumeOpticalDepth(vec3 origin, vec3 direction, vec2 limits,
+// Optical depth, change in slab illumination, and light from raised ice.
+vec3 ringVolumeOpticalDepth(vec3 origin, vec3 direction, vec2 limits,
     vec2 radialDerivative, vec2 angularDerivative, float footprint, float viewCosine) {
   float span = limits.y - limits.x;
-  if (span <= 0.0) return 0.0;
+  if (span <= 0.0) return vec3(0.0);
   // Four Gaussian scale heights cover the local layer. Integrating a linear
   // height profile exactly inside each step also resolves tilted thin peaks.
   int multiplier = span < 96.0 * uPREye.z ? 1 : span < 384.0 * uPREye.z ? 2 : 4;
   int count = min(64, multiplier * uPRVolumeSamples);
   float stepLength = span / float(count);
-  vec2 relative = vec2(-0.5, 0.5) * stepLength;
+  // The global bounds include kilometre-high waves even inside the thin
+  // layer. Reserve nearby samples before crossing the rest of a grazing ray.
+  float nearWeight = 0.0;
+  #ifdef PP_RING_VIEW
+  nearWeight = ringIceWeight(limits.x) * smoothstep(256.0, 2048.0, span);
+  #endif
+  // Fix near sample positions across neighbouring rays. Changing the
+  // spacing with the exit point draws horizontal stripes across a crest.
+  nearWeight *= 1.0 - smoothstep(uPREye.w, 2.0 * uPREye.w, abs(origin.y));
+  float localSpan = 320.0 * float(count);
+  float firstStep = min(320.0, max(0.35 * abs(origin.y), 2.0 * uPREye.z));
+  float previous = limits.x;
   float opticalDepth = 0.0;
-  for (int i = 0; i < 64; i++) {
-    if (i >= count) break;
+  vec2 light = vec2(0.0);
+  for (int i = 0; i < count; i++) {
     float t = limits.x + (float(i) + 0.5) * stepLength;
+    vec2 relative = vec2(-0.5, 0.5) * stepLength;
+    if (nearWeight > 0.0) {
+      float f = float(i + 1) / float(count);
+      float local = mix(firstStep * float(i + 1), localSpan * f, f);
+      float tail = max(0.0, span - localSpan) * pow(max(0.0, 4.0 * f - 3.0), 4.0);
+      float next = limits.x + min(span, mix(span * f, local + tail, nearWeight));
+      if (next <= previous) break;
+      t = 0.5 * (previous + next);
+      relative = vec2(-0.5, 0.5) * (next - previous);
+      previous = next;
+    }
     vec3 offset = origin + direction * t;
     RingPoint p = physicalCoordinates(offset.xz);
     vec3 h = ringHeight(p), normal = ringNormal(p, h);
-    float column = ringColumn(p, offset.y - h.x, dot(direction, normal) / normal.y, relative, direction, viewCosine > 0.0 ? t : 0.0);
+    float slope = dot(direction, normal) / normal.y;
+    float z = offset.y - h.x;
+    vec3 peak = ringPeak(p);
+    if (viewCosine > 0.0 && peak.y > 0.0) peak.y *= ringLiftWeight(direction, t, peak.x);
+    vec2 layers = ringColumn(peak, z, slope, relative);
+    float column = layers.x + layers.y;
     if (column < 1e-7) continue;
-    float depth = physicalDepth(p, radialDerivative, angularDerivative, footprint, i % 8);
+    // Above the horizon the plane intersection can lie at the eye.
+    // Filter the lifted material at its own distance instead.
+    float raised = 0.0;
+    #ifdef PP_RING_VIEW
+    raised = ringIceWeight(t) * layers.y / column;
+    #endif
+    float pixel = t / max(1.0, viewCosine * uPRFocalPx);
+    float width = mix(footprint, pixel, raised);
+    vec2 dr = mix(radialDerivative, vec2(pixel, 0.0), raised);
+    vec2 da = mix(angularDerivative, vec2(0.0, pixel / (uPRScale.y + p.dr)), raised);
+    float depth = physicalDepth(p, dr, da, width, i % 8);
     for (int j = 0; j < uPRGapCount; j++) depth *= ringGapAt(p.dr, physicalGap(p, j));
     if (viewCosine > 0.0) depth *= ringUnresolvedFraction(t, t * viewCosine);
-    opticalDepth += depth * column;
-    if (opticalDepth >= 16.0) return 16.0;
+    vec2 gain = vec2(0.0);
+    #ifdef PP_RING_VIEW
+    if (viewCosine > 0.0 && ringIceWeight(t) > 0.0) {
+      float elevated = layers.y / column;
+      float sigma = mix(uPREye.z, peak.z, elevated);
+      // A thin Gaussian can fall between adjacent steps. Shade its actual
+      // intersection inside this interval, not an empty midpoint.
+      float shift = abs(slope) < 1e-6 ? 0.0 : clamp((elevated * peak.x - z) / slope, relative.x, relative.y);
+      vec3 at = offset + shift * direction;
+      vec3 sun = transpose(uPRRingToWorld) * uSunDir;
+      vec2 ice = ringIceSample(physicalCoordinates(at.xz), at.y, sun, width, t + shift, 2.0 * sigma);
+      column *= ice.x;
+      // Raised ice sees the sun above the shadow it casts on the plane.
+      // Attenuate through the part of its Gaussian facing the star.
+      float altitude = (z + shift * slope - peak.x) * sign(sun.y) / peak.z;
+      float sunColumn = 0.5 * (1.0 - ringStructureErf(altitude * 0.707107));
+      float shade = exp(-depth * ice.x * peak.y * sunColumn / max(abs(sun.y), 0.03));
+      gain = vec2(ice.y * (1.0 - raised) - 1.0, ice.y * raised * shade);
+    }
+    #endif
+    float stepDepth = depth * column;
+    light += exp(-opticalDepth) * (1.0 - exp(-stepDepth)) * gain;
+    opticalDepth += stepDepth;
+    if (opticalDepth >= 16.0) break;
   }
-  return opticalDepth;
+  return vec3(min(16.0, opticalDepth), light);
 }
 
 float ringSolarTransmission(vec3 origin, vec3 ray, float maxDistance, vec2 dr, vec2 da, float footprint, int sampleIndex) {
   vec4 intervals = ringRayIntervals(origin, ray, 0.0, maxDistance);
   if (intervals.x >= intervals.y && intervals.z >= intervals.w) return 1.0;
-  if (abs(ray.y) < 0.01) {
-    float path = ringVolumeOpticalDepth(origin, ray, intervals.xy, dr, da, footprint, 0.0);
-    if (path < 16.0) path += ringVolumeOpticalDepth(origin, ray, intervals.zw, dr, da, footprint, 0.0);
-    return exp(-min(16.0, path));
-  }
-  float transmission = 1.0;
-  for (int i = 0; i < 2; i++) {
+  bool grazing = abs(ray.y) < 0.01;
+  float transmission = 1.0, path = 0.0;
+  int count = intervals.z < intervals.w ? 2 : 1;
+  for (int i = 0; i < count; i++) {
     vec2 section = i == 0 ? intervals.xy : intervals.zw;
     if (section.x >= section.y) continue;
+    if (grazing) {
+      path += ringVolumeOpticalDepth(origin, ray, section, dr, da, footprint, 0.0).x;
+      if (path >= 16.0) break;
+      continue;
+    }
     RingRay hit = ringRaySegment(origin, ray, section);
     if (hit.column <= 0.0) continue;
     float depth = physicalDepth(hit.point, dr, da, footprint, sampleIndex);
     transmission *= ringGapMoments(depth, hit.point, hit.point.dr, abs(dr.x) + abs(dr.y),
       vec3(hit.column, 0.0, 1.0)).x;
   }
-  return transmission;
+  return grazing ? exp(-min(16.0, path)) : transmission;
 }
 `;

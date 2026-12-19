@@ -135,7 +135,7 @@ vec3 physicalGap(RingPoint p, int i) {
 }
 `;
 
-export const RING_STRUCTURE_SHADOW_GLSL = /* glsl */ `
+export const RING_COLUMN_GLSL = /* glsl */ `
 float ringStructureErf(float x) {
   float t = 1.0 / (1.0 + 0.3275911 * abs(x));
   return sign(x) * (1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
@@ -144,12 +144,15 @@ float ringStructureErf(float x) {
 
 float ringStructureColumn(float from, float to, float scale, float length) {
   float delta = to - from;
-  if (abs(delta) < 0.01 * scale) return length * exp(-0.5 * pow(0.5 * (from + to) / scale, 2.0))
+  if (abs(delta) < 0.01 * scale) return length * exp(-0.5 * pow(0.5 * abs(from + to) / scale, 2.0))
     / (sqrt(ringTurn) * scale);
   vec2 a = vec2(from, to) / (sqrt(2.0) * scale);
   return length * abs(ringStructureErf(a.x) - ringStructureErf(a.y)) / (2.0 * abs(delta));
 }
+`;
 
+export const RING_STRUCTURE_SHADOW_GLSL = /* glsl */ `
+${RING_COLUMN_GLSL}
 vec2 ringPointXZ(RingPoint point) {
   float radius = uPRScale.y + point.dr;
   float halfSin = sin(0.5 * point.theta);

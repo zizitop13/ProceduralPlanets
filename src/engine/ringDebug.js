@@ -34,6 +34,7 @@ export const RING_DEBUG_FEATURES = Object.freeze({
   shape: 1 << 10,
   contamination: 1 << 11,
   rotation: 1 << 12,
+  volumetricIce: 1 << 13,
 });
 
 export function ringFeatureMask(features = {}) {
