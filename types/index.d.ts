@@ -11,7 +11,7 @@ export type RingDebugView =
 export type RingDebugFeature =
   | 'ringlets' | 'densityWaves' | 'bendingWaves' | 'straw' | 'wakes' | 'ringShadow'
   | 'planetShadow' | 'transmission' | 'planetshine' | 'specular' | 'shape'
-  | 'contamination' | 'rotation';
+  | 'contamination' | 'rotation' | 'volumetricIce';
 export type RingDebugFeatures = Partial<Record<RingDebugFeature, boolean>>;
 export const RING_DEBUG_VIEWS: Readonly<Record<RingDebugView, number>>;
 export const RING_DEBUG_FEATURES: Readonly<Record<RingDebugFeature, number>>;

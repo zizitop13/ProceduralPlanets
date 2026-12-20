@@ -200,6 +200,23 @@ test.each([
   },
 );
 
+test('ring ice defers the shared noise bake until approach and handles a close jump', () => {
+  const ring = new PhysicalRing(116464000, 0, 1.2, 2.2, 1, 0, { wake: false, straw: false });
+  try {
+    const { innerRadius, outerRadius, halfThickness } = ring.model;
+    ring.eye.set(innerRadius - 2e6, 0, 0);
+    expect(ring.iceNoiseLayers).toBe(0);
+    ring.eye.set(outerRadius + 750000, 0, 0);
+    expect(ring.iceNoiseLayers).toBe(8);
+    ring.eye.set(outerRadius, halfThickness + 500000, 0);
+    expect(ring.iceNoiseLayers).toBe(Infinity);
+    ring.setDebug('ring_final_composite', { volumetricIce: false });
+    expect(ring.iceNoiseLayers).toBe(0);
+  } finally {
+    ring.dispose();
+  }
+});
+
 test('density wave phase agrees at the same physical point across camera and angular chart boundaries', () => {
   const ring = new PhysicalRing(116464000, 0, 1.2, 2.2, 1, 0, {
     densityWaves: [{ radius: 110e6, mode: 4, amplitude: 0.4, dampingLength: 75000, phase: 1.7 }],

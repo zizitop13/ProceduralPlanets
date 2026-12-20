@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RING_COLUMN_GLSL } from './ringDisturbancesGLSL.js';
 import { TONEMAP_GLSL } from './PlanetPipeline.js';
 import { RING_GRAZING_LIGHT_COSINE } from './gas.js';
 import {
@@ -14,6 +15,7 @@ import {
   sampleRingParticleVerticalOffset,
   smoothstep,
   TAU,
+  verticalPeakField,
   verticalStructureShadow,
   wrapAngle,
 } from './ringPhysics.js';
@@ -78,6 +80,11 @@ const VERTEX = /* glsl */ `
 uniform mat4 uRingToView;
 uniform float uUnitsPerMetre, uPixelScale;
 attribute vec3 aIce; // radius (m), transmission toward the star, seed
+attribute vec4 aIcePath; // local height, optical depth, peak height and fraction
+uniform vec2 uIceLayer; // eye height above the layer and Gaussian scale in metres
+varying float vTransmission;
+const float ringTurn = 6.283185307179586;
+${RING_COLUMN_GLSL}
 attribute vec4 aMaterial; // linear reflectance, family index
 attribute vec4 aRotation;
 attribute float aShapeFamily;
@@ -105,6 +112,7 @@ void main() {
   mat3 toView = mat3(uRingToView) / uUnitsPerMetre;
   #ifdef ICE_SPRITE
     vec4 viewOffset = uRingToView * vec4(position, 1.0);
+    float height = aIcePath.x;
     vDiameter = max(aDust.x, uPixelScale * (2.0 * aIce.x) * uUnitsPerMetre / max(-viewOffset.z, 1e-12));
     vOpacity = aDust.x > 0.0 ? aDust.y : 1.0;
     float resolveShape = smoothstep(${(0.8 * silhouettePixels).toFixed(1)}, ${(1.2 * silhouettePixels).toFixed(1)}, vDiameter)
@@ -142,6 +150,7 @@ void main() {
     vLocal = mix(sphere, position, uShapeDeformation);
     vec3 rotated = rotateIce(vLocal, aRotation);
     vec4 viewOffset = uRingToView * vec4(aCentre + aIce.x * rotated, 1.0);
+    float height = aIcePath.x + aIce.x * rotated.y;
     vViewCentre = (uRingToView * vec4(aCentre, 1.0)).xyz;
     vDiameter = uPixelScale * (2.0 * aIce.x) * uUnitsPerMetre / max(-vViewCentre.z, 1e-12);
     vSurfaceView = toView * rotated;
@@ -150,6 +159,17 @@ void main() {
     vSurface = vec4(aIce.y, aIce.z, aFracture * uShapeDeformation, aMaterial.a);
     vShape = vec2(aShapeFamily, aLod);
   #endif
+  // Integrate only to the visible surface, so protruding facets stay sharp.
+  vTransmission = 1.0;
+  if (uIceLayer.y > 0.0) {
+    float path = length(viewOffset.xyz) / uUnitsPerMetre;
+    float column = ringStructureColumn(uIceLayer.x, height, uIceLayer.y, path);
+    if (aIcePath.w > 0.0) {
+      float scale = max(uIceLayer.y, 0.2 * abs(aIcePath.z));
+      column = mix(column, ringStructureColumn(uIceLayer.x - aIcePath.z, height - aIcePath.z, scale, path), aIcePath.w);
+    }
+    vTransmission = exp(-aIcePath.y * column);
+  }
   gl_Position = projectionMatrix * viewOffset;
   #include <logdepthbuf_vertex>
 }
@@ -157,6 +177,8 @@ void main() {
 
 const FRAGMENT = /* glsl */ `
 #include <logdepthbuf_pars_fragment>
+uniform sampler2D uRingLight;
+varying float vTransmission;
 varying float vDiameter;
 #ifdef ICE_SPRITE
 uniform float uShapeDeformation;
@@ -256,6 +278,20 @@ void main() {
     if (uRingParticleDebug == 19) lit = debugFamily(vShape.y + 2.0);
     gl_FragColor = vec4(lit, 1.0);
   #endif
+  if (vTransmission < 1.0) {
+    // The ring pass stores premultiplied light and unresolved transmission.
+    // Cap foreground extinction at the available column for this pixel.
+    vec4 slab = texelFetch(uRingLight, ivec2(gl_FragCoord.xy), 0);
+    float transmission = max(vTransmission, slab.a);
+    #ifdef ICE_SPRITE
+      gl_FragColor.a *= transmission;
+    #else
+      vec3 light = slab.rgb * (uExposure * 0.85);
+      if (uRingOutput != 1.0) light = aces(light);
+      if (uRingOutput == 0.0) light = linearToSrgb(light);
+      gl_FragColor.rgb = mix(light, gl_FragColor.rgb, transmission);
+    #endif
+  }
   #include <logdepthbuf_fragment>
 }
 `;
@@ -299,6 +335,7 @@ function ensureCapacity(batch) {
   // Keep the vertex data of the instanced shape when increasing capacity.
   grow(batch.instanced ? 'aCentre' : 'position', 3);
   grow('aIce', 3);
+  grow('aIcePath', 4);
   grow('aMaterial', 4);
   grow('aRotation', 4);
   grow('aShapeFamily', 1);
@@ -315,7 +352,7 @@ function commitBatch(batch) {
   if (instanced) geometry.instanceCount = count;
   else geometry.setDrawRange(0, count);
   if (!count) return;
-  const common = ['aIce', 'aMaterial', 'aRotation', 'aShapeFamily'];
+  const common = ['aIce', 'aIcePath', 'aMaterial', 'aRotation', 'aShapeFamily'];
   const attributes = instanced ? ['aCentre', 'aLod'] : ['position', 'aDust', 'aSilhouette'];
   for (const name of [...common, ...attributes]) {
     const attr = geometry.getAttribute(name);
@@ -368,6 +405,8 @@ function eachChunk(r, theta, reach, size, seconds, p, visit) {
 }
 
 const defaultUniforms = () => ({
+  uRingLight: { value: null },
+  uIceLayer: { value: new THREE.Vector2() },
   uRingToView: { value: new THREE.Matrix4() },
   uSunView: { value: new THREE.Vector3() },
   uPlanetView: { value: new THREE.Vector3() },
@@ -552,6 +591,8 @@ export class RingDetail {
       rotate: debugFeatures.rotation !== false,
       planetShadow: debugFeatures.planetShadow !== false,
     };
+    const volume = debugFeatures.volumetricIce !== false && !ring.debugView;
+    u.uIceLayer.value.set(-frame.layer, volume ? p.scaleHeight : 0);
     for (const bin of active) {
       const size = Math.sqrt(candidatesPerChunk / Math.max(1e-16, p.maxBase * bin.numberPerDepth));
       const local = chunkOpticalDepthBound(
@@ -577,11 +618,14 @@ export class RingDetail {
         }
       });
     }
-    if (distance < dustRange) {
-      const reach = Math.sqrt(dustRange ** 2 - vertical ** 2);
-      eachChunk(r, theta, reach, dustCell, seconds, p, (chunk, phase) => {
+    // Resolve a sparse sample of the remaining haze into individual grains.
+    // Keep the search bounded and the same orbital chunk IDs across frames.
+    const grains = (range, cell, seed) => {
+      if (distance >= range) return;
+      const reach = Math.sqrt(range ** 2 - vertical ** 2);
+      eachChunk(r, theta, reach, cell, seconds, p, (chunk, phase) => {
         if (!this.chunkVisible(chunk, phase, frame, 0)) return;
-        const id = hashPair(hashPair(p.seed ^ 0x58f38ded, chunk.radialIndex), chunk.angularIndex);
+        const id = hashPair(hashPair(p.seed ^ seed, chunk.radialIndex), chunk.angularIndex);
         this.put(
           {
             particleId: id,
@@ -594,12 +638,14 @@ export class RingDetail {
             materialSeed: id,
           },
           phase,
-          dustRange,
+          range,
           frame,
           true,
         );
       });
-    }
+    };
+    grains(dustRange, dustCell, 0x58f38ded);
+    if (volume) grains(300, 10, 0xd573b4ca);
     commitBatch(this.sprites);
     this.present = this.sprites.count > 0;
     for (const batch of this.rocks.values()) {
@@ -669,7 +715,9 @@ export class RingDetail {
     const h = height - eyeHeight;
     const distance = Math.hypot(radial, tangent, h);
     const rangeWeight = 1 - smoothstep(0.8 * range, range, distance);
-    const dustOpacity = dust ? rangeWeight * smoothstep(100, 450, distance) : 0;
+    const dustOpacity = dust
+      ? rangeWeight * (range < dustRange ? smoothstep(0, 3, distance) : smoothstep(100, 450, distance))
+      : 0;
     if (dust ? dustOpacity <= 0 : hash01(particle.particleId, 72) >= rangeWeight) return;
     this.offset.set(x, h, z);
     const view = this.view.copy(this.offset).applyMatrix4(this.uniforms.uRingToView.value);
@@ -738,6 +786,10 @@ export class RingDetail {
         family,
       );
     geometry.getAttribute('aIce').setXYZ(index, particle.radius, shadow, hash01(id, 67));
+    const peak = p.hasPeaks && range >= frame.clearance ? verticalPeakField(r, theta, seconds, p) : null;
+    geometry
+      .getAttribute('aIcePath')
+      .setXYZW(index, height - surface.height, tau, peak?.peakHeight ?? 0, peak?.peakFraction ?? 0);
     const q = dust
       ? this.rotation.identity()
       : particleRotation(id, frame.rotate ? seconds : 0, this.rotation, this.spin, this.spinAxis);
@@ -755,7 +807,8 @@ export class RingDetail {
           axes?.[2] ?? 1,
           shape ? hash01(shape.seed, 65) : 0,
         );
-      const size = dust ? mix(0.38, 0.82, hash01(id, 4) ** 2) : 0;
+      let size = dust ? mix(0.38, 0.82, hash01(id, 4) ** 2) : 0;
+      if (dust && range < dustRange) size = Math.min(2, size * Math.max(1, (0.02 * focal) / depth));
       geometry.getAttribute('aDust').setXY(index, size, dustOpacity * 0.85);
     }
   }
@@ -783,8 +836,9 @@ export class RingDetail {
     );
   }
 
-  render(renderer, target, { output, depthTest, depthWrite }) {
+  render(renderer, target, { ringLight, output, depthTest, depthWrite }) {
     if (!this.present) return;
+    this.uniforms.uRingLight.value = ringLight;
     this.uniforms.uRingOutput.value = output;
     this.spriteMaterial.depthTest = this.fragmentMaterial.depthTest = depthTest;
     this.fragmentMaterial.depthWrite = depthWrite;

@@ -41,7 +41,22 @@ test('uses spots at distance and keeps close ring rocks populated after time war
       return { rocks, spots: detail.sprites.count };
     }
 
+    function nearbyGrains() {
+      const positions = detail.sprites.geometry.getAttribute('position');
+      const sizes = detail.sprites.geometry.getAttribute('aDust');
+      const path = detail.sprites.geometry.getAttribute('aIcePath');
+      const point = new Vector3();
+      let grains = 0;
+      for (let i = 0; i < detail.sprites.count; i++) {
+        if (sizes.getX(i) === 0 || point.fromBufferAttribute(positions, i).length() >= 100) continue;
+        expect(path.getY(i)).toBeGreaterThan(0);
+        grains++;
+      }
+      return grains;
+    }
+
     const distant = view(500, 0);
+    expect(nearbyGrains()).toBe(0);
     expect(distant.spots).toBeGreaterThan(100);
     expect(distant.rocks).toBeLessThan(distant.spots / 10);
     for (const seconds of [0, 1_000_000, 32_000_000]) {
@@ -49,6 +64,13 @@ test('uses spots at distance and keeps close ring rocks populated after time war
       expect(close.spots).toBeGreaterThan(100);
       expect(close.rocks).toBeGreaterThan(0);
       expect(detail.present).toBe(true);
+      expect(nearbyGrains()).toBeGreaterThan(0);
+      expect(detail.uniforms.uIceLayer.value.y).toBe(ring.model.scaleHeight);
+      ring.setDebug('ring_final_composite', { volumetricIce: false });
+      expect(view(10, seconds).rocks).toBe(close.rocks);
+      expect(detail.uniforms.uIceLayer.value.y).toBe(0);
+      expect(nearbyGrains()).toBe(0);
+      ring.setDebug('ring_final_composite', {});
     }
   } finally {
     detail.dispose();
